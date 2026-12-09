@@ -1,1 +1,445 @@
-// MPI project code
+// dcci_mpi.cpp -- Edge-directed bicubic upscaling (DCCI), MPI version.
+// D. Zhou, X. Shen, W. Dong, "Image zooming using directional cubic convolution
+// interpolation", IET Image Processing, 2012.
+// OpenCV is used only for image I/O and the cv::Mat container. Output: (2w-1) x (2h-1).
+//
+// Parallel design (SPMD, row-block decomposition):
+//   1. rank 0 reads the image, converts it to gray and broadcasts it to every rank
+//   2. the OUTPUT rows are split into one contiguous block per rank
+//   3. every rank fills its own block: step 1 (diagonal holes), halo exchange, step 2 (horizontal/vertical holes)
+//   4. rank 0 gathers all blocks into the final image
+// The halo exchange (3 rows with each neighbour) is needed between step 1 and step 2, because step 2 reads
+// step-1 results that lie up to 3 rows outside the block.
+//
+// Build (Linux / Colab):
+//   mpic++ -O2 -std=c++17 dcci_mpi.cpp -o dcci_mpi `pkg-config --cflags --libs opencv4`
+//
+// Usage (same style as dcci_seq and dcci_omp):
+//   mpirun -np <P> ./dcci_mpi <input> [output.png | -] [repeats] [psnr] [check=<ref.png>] [detail=<file.csv>]
+//     output.png    : save the upscaled image ("-" or omitted = do not save)
+//     repeats       : number of timed runs (default 5); the MEDIAN is reported (use an odd number)
+//     psnr          : also print PSNR of DCCI and bicubic (not timed)
+//     check=<ref>   : compare the result pixel by pixel with <ref>, the PNG written by dcci_seq
+//     detail=<file> : append one row (compute time, communication time, imbalance, ...) to this CSV file
+//   On a machine with fewer cores than ranks add --oversubscribe (OpenMPI); speedups are then not meaningful.
+//
+// Result line (stdout, rank 0):  dcci,<input>,<width>,<height>,<median_seconds>
+//   (width/height = INPUT image size; time = Bcast + build + both steps + halo exchange + conversion + Gatherv)
+//
+// Example:
+//   ./dcci_seq    Dataset/image1_1024x1024.png ref.png 5
+//   mpirun -np 4 ./dcci_mpi Dataset/image1_1024x1024.png out.png 5 psnr check=ref.png
+#include <mpi.h>
+#include "opencv2/opencv.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <vector>
+
+static const float THRESHOLD = 1.15f;   // DCCI paper: above this ratio = one clear edge direction
+static const int   HALO = 3;            // ghost rows above/below (largest reach of the stencil)
+
+// Local slab: owns global rows [start, start+rows), plus HALO ghost rows above and below.
+struct Slab {
+    int W, H, start, rows;
+    std::vector<float> d;
+    Slab(int W_, int H_, int start_, int rows_)
+        : W(W_), H(H_), start(start_), rows(rows_), d((size_t)(rows_ + 2 * HALO)* W_, 0.0f) {
+    }
+    float& at(int x, int y) { return d[(size_t)(y - start + HALO) * W + x]; }   // takes GLOBAL coordinates
+};
+
+// 4-point cubic convolution at the midpoint, along direction (ex,ey)
+static float cubicAlong(Slab& S, int x, int y, int ex, int ey) {
+    auto at = [&](int k) { return S.at(x + k * ex, y + k * ey); };
+    return (-at(-3) + 9.0f * at(-1) + 9.0f * at(1) - at(3)) / 16.0f;
+}
+
+// step 1 fills (odd,odd) pixels along the diagonals, step 2 fills the rest horizontally/vertically.
+// Same per-pixel logic as the sequential program; only the rows owned by this rank are visited.
+static void dcciStep(Slab& S, int step) {
+    const int W = S.W, H = S.H;
+    auto px = [&](int x, int y) { return S.at(x, y); };
+    for (int y = S.start; y < S.start + S.rows; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const bool isNew = step == 1 ? ((x & 1) && (y & 1)) : (((x + y) & 1) == 1);
+            if (!isNew) continue;
+
+            float value;
+            if (x >= 3 && x < W - 3 && y >= 3 && y < H - 3) {
+                const int ax = 1, ay = step == 1 ? 1 : 0;      // direction A
+                const int bx = step == 1 ? 1 : 0;              // direction B
+                const int by = step == 1 ? -1 : 1;
+
+                // dA, dB: total intensity change along each direction (9 pairs each)
+                float dA = 0.0f, dB = 0.0f;
+                if (step == 1) {
+                    for (int j = -2; j <= 2; j += 2)
+                        for (int i = -2; i <= 2; i += 2) {
+                            dA += std::fabs(px(x + i - 1, y + j - 1) - px(x + i + 1, y + j + 1));
+                            dB += std::fabs(px(x + i - 1, y + j + 1) - px(x + i + 1, y + j - 1));
+                        }
+                }
+                else {
+                    for (int j = -2; j <= 2; ++j)
+                        for (int i = -2; i <= 2; ++i) {
+                            if (std::abs(i) + std::abs(j) > 2 || ((i + j) & 1)) continue;
+                            dA += std::fabs(px(x + i - 1, y + j) - px(x + i + 1, y + j));
+                            dB += std::fabs(px(x + i, y + j - 1) - px(x + i, y + j + 1));
+                        }
+                }
+
+                if ((1.0f + dA) / (1.0f + dB) > THRESHOLD)          // A changes a lot: follow B
+                    value = cubicAlong(S, x, y, bx, by);
+                else if ((1.0f + dB) / (1.0f + dA) > THRESHOLD)     // B changes a lot: follow A
+                    value = cubicAlong(S, x, y, ax, ay);
+                else {                                              // no clear edge: blend
+                    const double wA = 1.0 / (1.0 + std::pow((double)dA, 5));
+                    const double wB = 1.0 / (1.0 + std::pow((double)dB, 5));
+                    value = (float)((wA * cubicAlong(S, x, y, ax, ay) +
+                        wB * cubicAlong(S, x, y, bx, by)) / (wA + wB));
+                }
+            }
+            else {
+                // Border: average the nearest known neighbours that exist
+                static const int N1[4][2] = { { 1,1 },{ 1,-1 },{ -1,1 },{ -1,-1 } };
+                static const int N2[4][2] = { { 1,0 },{ -1,0 },{ 0,1 },{ 0,-1 } };
+                float sum = 0.0f; int cnt = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const int* n = step == 1 ? N1[k] : N2[k];
+                    int nx = x + n[0], ny = y + n[1];
+                    if (nx >= 0 && nx < W && ny >= 0 && ny < H) { sum += px(nx, ny); ++cnt; }
+                }
+                value = sum / cnt;
+            }
+            S.at(x, y) = std::min(255.0f, std::max(0.0f, value));
+        }
+    }
+}
+
+// Exchange HALO rows with the upper and lower neighbour (MPI_PROC_NULL at the first/last rank = no-op).
+static void exchangeHalo(Slab& S, int rank, int size) {
+    const int up = rank > 0 ? rank - 1 : MPI_PROC_NULL;
+    const int down = rank < size - 1 ? rank + 1 : MPI_PROC_NULL;
+    const int cnt = HALO * S.W;
+    float* base = S.d.data();
+    // my first HALO rows go up; the lower neighbour's first rows arrive in my bottom ghost rows
+    MPI_Sendrecv(base + (size_t)HALO * S.W, cnt, MPI_FLOAT, up, 0,
+        base + (size_t)(HALO + S.rows) * S.W, cnt, MPI_FLOAT, down, 0,
+        MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    // my last HALO rows go down; the upper neighbour's last rows arrive in my top ghost rows
+    MPI_Sendrecv(base + (size_t)S.rows * S.W, cnt, MPI_FLOAT, down, 1,
+        base, cnt, MPI_FLOAT, up, 1,
+        MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+}
+
+// Manual grayscale conversion (imread returns channels in B, G, R order)
+static cv::Mat toGray(const cv::Mat& color) {
+    cv::Mat gray(color.rows, color.cols, CV_8UC1);
+    for (int y = 0; y < color.rows; ++y)
+        for (int x = 0; x < color.cols; ++x) {
+            const cv::Vec3b p = color.at<cv::Vec3b>(y, x);
+            gray.at<uchar>(y, x) = static_cast<uchar>(0.114f * p[0] + 0.587f * p[1] + 0.299f * p[2] + 0.5f);
+        }
+    return gray;
+}
+
+// ---------------------------------------------------------------------------
+// Comparison method and quality metric (used only for the optional "psnr" test, rank 0 only, not timed)
+// ---------------------------------------------------------------------------
+static inline float cubicWeight(float d) {
+    d = std::abs(d);
+    if (d <= 1.0f) return 1.5f * d * d * d - 2.5f * d * d + 1.0f;
+    else if (d < 2.0f) return -0.5f * d * d * d + 2.5f * d * d - 4.0f * d + 2.0f;
+    return 0.0f;
+}
+
+// Manual bicubic (Catmull-Rom), corner-aligned mapping so that originals land on the even grid positions.
+static cv::Mat manualBicubicResize(const cv::Mat& src, int newWidth, int newHeight) {
+    cv::Mat dst(newHeight, newWidth, CV_8UC1);
+    float scaleX = static_cast<float>(src.cols - 1) / (newWidth - 1);
+    float scaleY = static_cast<float>(src.rows - 1) / (newHeight - 1);
+    for (int y = 0; y < newHeight; ++y) {
+        for (int x = 0; x < newWidth; ++x) {
+            float srcX = x * scaleX, srcY = y * scaleY;
+            int x0 = static_cast<int>(std::floor(srcX));
+            int y0 = static_cast<int>(std::floor(srcY));
+            float dx = srcX - x0, dy = srcY - y0;
+            float sum = 0.0f;
+            for (int m = -1; m <= 2; ++m) {
+                int sy = std::clamp(y0 + m, 0, src.rows - 1);
+                float wy = cubicWeight(m - dy);
+                for (int n = -1; n <= 2; ++n) {
+                    int sx = std::clamp(x0 + n, 0, src.cols - 1);
+                    sum += src.at<uchar>(sy, sx) * cubicWeight(n - dx) * wy;
+                }
+            }
+            dst.at<uchar>(y, x) = static_cast<uchar>(std::clamp(std::round(sum), 0.0f, 255.0f));
+        }
+    }
+    return dst;
+}
+
+// PSNR in dB (higher = closer to the reference)
+static double computePSNR(const cv::Mat& a, const cv::Mat& b) {
+    double mse = 0.0;
+    for (int y = 0; y < a.rows; ++y)
+        for (int x = 0; x < a.cols; ++x) {
+            double d = (double)a.at<uchar>(y, x) - (double)b.at<uchar>(y, x);
+            mse += d * d;
+        }
+    mse /= (double)a.rows * a.cols;
+    if (mse == 0.0) return 99.0;
+    return 10.0 * std::log10(255.0 * 255.0 / mse);
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+struct Timing { double total, comp, comm; };
+
+static std::string stemOf(const std::string& path) {
+    size_t slash = path.find_last_of("/\\");
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    size_t dot = base.find_last_of('.');
+    return (dot == std::string::npos) ? base : base.substr(0, dot);
+}
+
+static double medianOf(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    return (n % 2) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
+static double meanOf(const std::vector<double>& v) {
+    double s = 0.0;
+    for (double x : v) s += x;
+    return v.empty() ? 0.0 : s / v.size();
+}
+
+// One complete parallel run (every rank must call it).
+// Timed scope: Bcast -> build slab -> step 1 -> halo exchange -> step 2 -> uchar conversion -> Gatherv.
+// This is the same work as the sequential dcciUpscale (buffer build + both steps + conversion) plus the MPI communication.
+// comp = time this rank spent computing, comm = time this rank spent in MPI communication
+// (comm includes time spent waiting for other ranks).
+// srcBuf holds the gray image on rank 0 and must be allocated (srcRows*srcCols) on all ranks. out is filled on rank 0.
+static Timing runDcci(int rank, int size, std::vector<uchar>& srcBuf, int srcRows, int srcCols, cv::Mat& out) {
+    const int W = 2 * srcCols - 1, H = 2 * srcRows - 1;
+    double comp = 0.0, comm = 0.0, a;
+
+    MPI_Barrier(MPI_COMM_WORLD);
+    const double t0 = MPI_Wtime();
+
+    a = MPI_Wtime();
+    MPI_Bcast(srcBuf.data(), srcRows * srcCols, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
+    comm += MPI_Wtime() - a;
+
+    // row-block decomposition of the OUTPUT rows (the first H % size ranks get one extra row)
+    std::vector<int> rowsOf(size), startOf(size);
+    for (int r = 0, s = 0; r < size; ++r) {
+        rowsOf[r] = H / size + (r < H % size ? 1 : 0);
+        startOf[r] = s;
+        s += rowsOf[r];
+    }
+
+    a = MPI_Wtime();
+    Slab S(W, H, startOf[rank], rowsOf[rank]);
+    // original pixels (even,even) of my rows AND of the ghost rows (step 1 reads the ghost originals)
+    for (int gy = std::max(0, S.start - HALO); gy < std::min(H, S.start + S.rows + HALO); ++gy) {
+        if (gy & 1) continue;
+        for (int x = 0; x < W; x += 2)
+            S.at(x, gy) = srcBuf[(size_t)(gy / 2) * srcCols + x / 2];
+    }
+    dcciStep(S, 1);
+    comp += MPI_Wtime() - a;
+
+    a = MPI_Wtime();
+    exchangeHalo(S, rank, size);      // step 2 needs the step-1 results of the neighbours' boundary rows
+    comm += MPI_Wtime() - a;
+
+    a = MPI_Wtime();
+    dcciStep(S, 2);
+    std::vector<uchar> local((size_t)S.rows * W);
+    for (int y = 0; y < S.rows; ++y)
+        for (int x = 0; x < W; ++x)
+            local[(size_t)y * W + x] = static_cast<uchar>(std::round(S.d[(size_t)(y + HALO) * W + x]));
+    comp += MPI_Wtime() - a;
+
+    a = MPI_Wtime();
+    std::vector<int> counts(size), displs(size);
+    for (int r = 0; r < size; ++r) { counts[r] = rowsOf[r] * W; displs[r] = startOf[r] * W; }
+    if (rank == 0) out.create(H, W, CV_8UC1);
+    MPI_Gatherv(local.data(), (int)local.size(), MPI_UNSIGNED_CHAR,
+        rank == 0 ? out.data : nullptr, counts.data(), displs.data(),
+        MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
+    comm += MPI_Wtime() - a;
+
+    return { MPI_Wtime() - t0, comp, comm };
+}
+
+int main(int argc, char** argv) {
+    MPI_Init(&argc, &argv);
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    if (argc < 2) {
+        if (rank == 0)
+            std::cerr << "Usage: mpirun -np <P> " << argv[0]
+            << " <input> [output.png | -] [repeats] [psnr] [check=<ref.png>] [detail=<file.csv>]" << std::endl;
+        MPI_Finalize();
+        return 1;
+    }
+
+    // ---- command line (every rank parses the same arguments) ----
+    const std::string path = argv[1];
+    const std::string outName = argc > 2 ? argv[2] : "-";
+    int repeats = argc > 3 ? std::atoi(argv[3]) : 5;
+    if (repeats < 1) repeats = 1;
+    bool doPsnr = false;
+    std::string refPath, detailPath;
+    for (int i = 4; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "psnr") doPsnr = true;
+        else if (a.rfind("check=", 0) == 0) refPath = a.substr(6);
+        else if (a.rfind("detail=", 0) == 0) detailPath = a.substr(7);
+    }
+
+    // ---- rank 0 reads the image and converts to gray (not timed) ----
+    int dims[2] = { 0, 0 };
+    cv::Mat img;                          // gray image, rank 0 only
+    std::vector<uchar> srcBuf;
+    if (rank == 0) {
+        const cv::Mat color = cv::imread(path);
+        if (color.empty() || color.cols < 3 || color.rows < 3) {
+            std::cerr << "Error: need a readable image of at least 3x3: " << path << std::endl;
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+        img = toGray(color);
+        dims[0] = img.rows; dims[1] = img.cols;
+        srcBuf.assign(img.data, img.data + (size_t)img.rows * img.cols);
+    }
+    MPI_Bcast(dims, 2, MPI_INT, 0, MPI_COMM_WORLD);
+    const int srcRows = dims[0], srcCols = dims[1];
+    if (rank != 0) srcBuf.resize((size_t)srcRows * srcCols);
+
+    const int W = 2 * srcCols - 1, H = 2 * srcRows - 1;
+    if (H < HALO * size) {   // every rank must own at least HALO rows so that the halo exchange is valid
+        if (rank == 0)
+            std::cerr << "Error: too many processes (" << size << ") for image height " << H
+            << ". Use at most " << H / HALO << "." << std::endl;
+        MPI_Finalize();
+        return 1;
+    }
+
+    // ---- timed parallel runs ----
+    // total of a run = slowest rank (MPI_MAX). Median over the repeats is reported, like dcci_seq and dcci_omp.
+    cv::Mat out;
+    std::vector<double> totals, comps, comms;
+    for (int r = 0; r < repeats; ++r) {
+        const Timing t = runDcci(rank, size, srcBuf, srcRows, srcCols, out);
+        double tmax = 0.0;
+        MPI_Reduce(&t.total, &tmax, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);   // not part of the timed scope
+        totals.push_back(tmax);
+        comps.push_back(t.comp);
+        comms.push_back(t.comm);
+    }
+
+    // ---- per-rank medians gathered on rank 0 (for communication cost and load imbalance) ----
+    const double myComp = medianOf(comps), myComm = medianOf(comms);
+    std::vector<double> allComp(size), allComm(size);
+    MPI_Gather(&myComp, 1, MPI_DOUBLE, allComp.data(), 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Gather(&myComm, 1, MPI_DOUBLE, allComm.data(), 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+
+    // ---- optional quality test (PSNR): keep every 2nd pixel, upscale in parallel, compare with the original ----
+    double psnrDcci = 0.0, psnrBicubic = 0.0;
+    bool psnrDone = false;
+    if (doPsnr) {
+        const int lowRows = (srcRows + 1) / 2, lowCols = (srcCols + 1) / 2;
+        if (lowRows < 3 || lowCols < 3 || 2 * lowRows - 1 < HALO * size) {
+            if (rank == 0) std::cerr << "Note: image too small for the PSNR test with " << size << " processes, skipped." << std::endl;
+        }
+        else {
+            std::vector<uchar> lowBuf((size_t)lowRows * lowCols);
+            if (rank == 0)
+                for (int y = 0; y < lowRows; ++y)
+                    for (int x = 0; x < lowCols; ++x)
+                        lowBuf[(size_t)y * lowCols + x] = img.at<uchar>(2 * y, 2 * x);
+            cv::Mat lowOut;
+            runDcci(rank, size, lowBuf, lowRows, lowCols, lowOut);      // all ranks take part
+            if (rank == 0) {
+                cv::Mat ref(2 * lowRows - 1, 2 * lowCols - 1, CV_8UC1);
+                for (int y = 0; y < ref.rows; ++y)
+                    for (int x = 0; x < ref.cols; ++x)
+                        ref.at<uchar>(y, x) = img.at<uchar>(y, x);
+                const cv::Mat low(lowRows, lowCols, CV_8UC1, lowBuf.data());
+                psnrDcci = computePSNR(lowOut, ref);
+                psnrBicubic = computePSNR(manualBicubicResize(low, ref.cols, ref.rows), ref);
+                psnrDone = true;
+            }
+        }
+    }
+
+    // ---- everything below is rank 0 only ----
+    if (rank == 0) {
+        const double seconds = medianOf(totals);
+        const double maxComp = *std::max_element(allComp.begin(), allComp.end());
+        const double maxComm = *std::max_element(allComm.begin(), allComm.end());
+        const double imbalance = maxComp / meanOf(allComp);          // 1.00 = perfectly balanced
+
+        std::cout << "processes=" << size << " repeats=" << repeats << std::endl;
+
+        // correctness against the sequential output (PNG written by dcci_seq)
+        long diff = -1; int maxd = -1;
+        if (!refPath.empty()) {
+            const cv::Mat seqImg = cv::imread(refPath, cv::IMREAD_GRAYSCALE);
+            if (seqImg.empty() || seqImg.size() != out.size()) {
+                std::cout << "Correctness: FAILED (cannot read " << refPath << " or the image sizes do not match)" << std::endl;
+            }
+            else {
+                diff = 0; maxd = 0;
+                for (int y = 0; y < H; ++y)
+                    for (int x = 0; x < W; ++x) {
+                        const int d = std::abs((int)seqImg.at<uchar>(y, x) - (int)out.at<uchar>(y, x));
+                        if (d) ++diff;
+                        maxd = std::max(maxd, d);
+                    }
+                if (diff == 0) std::cout << "Correctness: MPI output is identical to sequential" << std::endl;
+                else std::cout << "Correctness: " << diff << " pixels differ from sequential (max difference " << maxd << ")" << std::endl;
+            }
+        }
+
+        if (psnrDone) {
+            std::cout << std::fixed << std::setprecision(2)
+                << "psnr_dcci," << psnrDcci << "\n"
+                << "psnr_bicubic," << psnrBicubic << std::endl;
+        }
+
+        if (!detailPath.empty()) {
+            const bool exists = std::ifstream(detailPath).good();
+            std::ofstream csv(detailPath, std::ios::app);
+            if (!exists)
+                csv << "image,src_w,src_h,processes,repeats,median_s,max_comp_s,max_comm_s,imbalance,diff_pixels,max_diff\n";
+            csv << std::setprecision(8) << stemOf(path) << "," << srcCols << "," << srcRows << "," << size << ","
+                << repeats << "," << seconds << "," << maxComp << "," << maxComm << "," << imbalance << ","
+                << diff << "," << maxd << "\n";
+        }
+
+        if (outName != "-" && !cv::imwrite(outName, out)) {
+            std::cerr << "Error: could not save " << outName << std::endl;
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+
+        // the line read by run_experiments.py: dcci,<input>,<width>,<height>,<seconds>
+        std::cout << std::fixed << std::setprecision(6)
+            << "dcci," << path << "," << srcCols << "," << srcRows << "," << seconds << std::endl;
+    }
+
+    MPI_Finalize();
+    return 0;
+}
