@@ -1,0 +1,113 @@
+"""Generate a terminal summary table and display an image comparison grid."""
+import pandas as pd
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+import argparse
+import subprocess
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--csv", default="results.csv")
+parser.add_argument("--data", default="../Dataset", help="Folder with original images")
+parser.add_argument("--out", default="graphs")
+args = parser.parse_args()
+
+df = pd.read_csv(args.csv)
+out_dir = Path(args.out)
+out_dir.mkdir(parents=True, exist_ok=True)
+
+# ==========================================
+# 1. Print terminal summary table
+# ==========================================
+print("=" * 55)
+# Pick the LARGEST image by pixel count for the demonstration
+target_image = df.sort_values("pixels", ascending=False)["file"].iloc[0] 
+pixels = df[df["file"] == target_image]["pixels"].iloc[0]
+
+print(f"=== image: {target_image} ===")
+print(f"({df[df['file'] == target_image]['width'].iloc[0]}x{df[df['file'] == target_image]['height'].iloc[0]})\n")
+
+seq_time = df[(df.label == "seq") & (df.file == target_image)]["seconds"].min()
+if pd.notna(seq_time):
+    print(f"Sequential : {seq_time * 1000:.2f} ms\n")
+
+print(f"{'Threads':<12} {'Time (ms)':<12} {'Speedup':<10} {'Efficiency'}")
+print("-" * 55)
+
+omp_subset = df[(df.label == "omp") & (df.file == target_image)].sort_values("threads")
+best_speedup = 0
+best_thread = 1
+best_time = None
+
+for _, row in omp_subset.iterrows():
+    threads = int(row['threads'])
+    t = row['seconds']
+    if pd.notna(seq_time) and t > 0:
+        speedup = seq_time / t
+        eff = (speedup / threads) * 100
+        if speedup > best_speedup:
+            best_speedup = speedup
+            best_thread = threads
+            best_time = t
+        print(f"T={threads:<10} {t * 1000:<12.2f} {f'{speedup:.2f}x':<10} {eff:.1f}%")
+    else:
+        print(f"T={threads:<10} {t * 1000:<12.2f} {'n/a':<10} n/a")
+
+if best_speedup > 0:
+    print(f"\nBest: T={best_thread} ({best_speedup:.2f}x)")
+if pd.notna(seq_time):
+    w_in = int(df[df["file"] == target_image]["width"].iloc[0])
+    h_in = int(df[df["file"] == target_image]["height"].iloc[0])
+    out_mp = (2 * w_in - 1) * (2 * h_in - 1) / 1e6
+    line = f"Throughput (output MP/s): sequential {out_mp / seq_time:.1f}"
+    if best_time:
+        line += f" | OpenMP best {out_mp / best_time:.1f}"
+    print(line)
+print("=" * 55 + "\n")
+
+# ==========================================
+# 2. Prepare image comparison grid
+# ==========================================
+input_path = Path(args.data) / target_image
+original = cv2.imread(str(input_path), cv2.IMREAD_GRAYSCALE)
+if original is None:
+    sys.exit(f"[Error] Cannot read image: {input_path}. Please check your --data path.")
+
+# Automatically generate DCCI image if it doesn't exist
+dcci_path = out_dir / f"output_dcci_{Path(target_image).stem}.png"
+if not dcci_path.exists():
+    print(f"[Info] {dcci_path} not found. Auto-running ./dcci_seq to generate it...")
+    try:
+        subprocess.run(["./dcci_seq", str(input_path), str(dcci_path), "1"], check=True, stdout=subprocess.DEVNULL)
+    except Exception as e:
+        sys.exit(f"[Error] Failed to run dcci_seq: {e}")
+
+upscaled = cv2.imread(str(dcci_path), cv2.IMREAD_GRAYSCALE)
+
+if original is not None and upscaled is not None:
+    h, w = original.shape
+    crop_h, crop_w = h // 3, w // 3
+    y, x = h // 4, w // 4
+
+    crop_orig = original[y:y+crop_h, x:x+crop_w]
+    crop_orig_big = cv2.resize(crop_orig, (crop_w*4, crop_h*4), interpolation=cv2.INTER_NEAREST)
+    crop_dcci = upscaled[y*2:y*2+crop_h*2, x*2:x*2+crop_w*2]
+
+    # ==========================================
+    # 3. Plot and display
+    # ==========================================
+    fig, axes = plt.subplots(1, 4, figsize=(16, 5))
+    axes[0].imshow(original, cmap='gray'); axes[0].set_title(f'Original ({w}x{h})'); axes[0].axis('off')
+    axes[1].imshow(upscaled, cmap='gray'); axes[1].set_title(f'DCCI ({upscaled.shape[1]}x{upscaled.shape[0]})'); axes[1].axis('off')
+    axes[2].imshow(crop_orig_big, cmap='gray'); axes[2].set_title('Crop: original (nearest)'); axes[2].axis('off')
+    axes[3].imshow(crop_dcci, cmap='gray'); axes[3].set_title('Crop: DCCI'); axes[3].axis('off')
+
+    plt.tight_layout()
+    out_file = out_dir / "visual_comparison.png"
+    plt.savefig(out_file, dpi=180)
+    print(f"Saved image comparison to {out_file}")
+    
+    # Display the plot directly
+    plt.show()
