@@ -1,0 +1,213 @@
+// Edge-directed bicubic upscaling (DCCI): D. Zhou, X. Shen, W. Dong,
+// "Image zooming using directional cubic convolution interpolation", IET Image Processing, 2012.
+// OpenCV is used only for image I/O and the cv::Mat container. Output: (2w-1) x (2h-1).
+// Compile with C++17 (Release, x64).
+// Usage: dcci_seq <input_image> [output_image | -] [repeats] [psnr]
+//   output_image : save the upscaled image here ("-" or omitted = do not save)
+//   repeats      : how many times to run the timed part (default 1); the median is reported
+//   psnr         : add the word "psnr" to also print a quality test (not timed)
+// Result line (stdout):  dcci,<input>,<width>,<height>,<median_seconds>
+#include "opencv2/opencv.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+static const float THRESHOLD = 1.15f;   // above this ratio: one clear edge direction
+
+// 4-point cubic convolution at the midpoint, along direction (ex,ey)
+static float cubicAlong(const std::vector<float>& I, int W, int x, int y, int ex, int ey) {
+    auto at = [&](int k) { return I[(size_t)(y + k * ey) * W + (x + k * ex)]; };
+    return (-at(-3) + 9.0f * at(-1) + 9.0f * at(1) - at(3)) / 16.0f;
+}
+
+// step 1: fill (odd,odd) pixels along the diagonals
+// step 2: fill the remaining pixels horizontally / vertically
+static void dcciStep(std::vector<float>& I, int W, int H, int step) {
+    auto px = [&](int x, int y) { return I[(size_t)y * W + x]; };
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const bool isNew = step == 1 ? ((x & 1) && (y & 1)) : (((x + y) & 1) == 1);
+            if (!isNew) continue;
+
+            float value;
+            if (x >= 3 && x < W - 3 && y >= 3 && y < H - 3) {
+                const int ax = 1, ay = step == 1 ? 1 : 0;    // direction A
+                const int bx = step == 1 ? 1 : 0;            // direction B
+                const int by = step == 1 ? -1 : 1;
+
+                // dA, dB: total intensity change along each direction (9 pairs each)
+                float dA = 0.0f, dB = 0.0f;
+                if (step == 1) {
+                    for (int j = -2; j <= 2; j += 2)
+                        for (int i = -2; i <= 2; i += 2) {
+                            dA += std::fabs(px(x + i - 1, y + j - 1) - px(x + i + 1, y + j + 1));
+                            dB += std::fabs(px(x + i - 1, y + j + 1) - px(x + i + 1, y + j - 1));
+                        }
+                }
+                else {
+                    for (int j = -2; j <= 2; ++j)
+                        for (int i = -2; i <= 2; ++i) {
+                            if (std::abs(i) + std::abs(j) > 2 || ((i + j) & 1)) continue;
+                            dA += std::fabs(px(x + i - 1, y + j) - px(x + i + 1, y + j));
+                            dB += std::fabs(px(x + i, y + j - 1) - px(x + i, y + j + 1));
+                        }
+                }
+
+                if ((1.0f + dA) / (1.0f + dB) > THRESHOLD)          // A changes a lot: follow B
+                    value = cubicAlong(I, W, x, y, bx, by);
+                else if ((1.0f + dB) / (1.0f + dA) > THRESHOLD)     // B changes a lot: follow A
+                    value = cubicAlong(I, W, x, y, ax, ay);
+                else {                                              // no clear edge: blend
+                    const double wA = 1.0 / (1.0 + std::pow((double)dA, 5));
+                    const double wB = 1.0 / (1.0 + std::pow((double)dB, 5));
+                    value = (float)((wA * cubicAlong(I, W, x, y, ax, ay) +
+                                     wB * cubicAlong(I, W, x, y, bx, by)) / (wA + wB));
+                }
+            }
+            else {
+                // Border: average the nearest known neighbours that exist
+                static const int N1[4][2] = { {1,1},{1,-1},{-1,1},{-1,-1} };
+                static const int N2[4][2] = { {1,0},{-1,0},{0,1},{0,-1} };
+                float sum = 0.0f; int cnt = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const int* n = step == 1 ? N1[k] : N2[k];
+                    int nx = x + n[0], ny = y + n[1];
+                    if (nx >= 0 && nx < W && ny >= 0 && ny < H) { sum += px(nx, ny); ++cnt; }
+                }
+                value = sum / cnt;
+            }
+            I[(size_t)y * W + x] = std::min(255.0f, std::max(0.0f, value));
+        }
+    }
+}
+
+cv::Mat dcciUpscale(const cv::Mat& src) {
+    const int W = 2 * src.cols - 1, H = 2 * src.rows - 1;
+    std::vector<float> I((size_t)W * H, 0.0f);
+    for (int y = 0; y < src.rows; ++y)
+        for (int x = 0; x < src.cols; ++x)
+            I[(size_t)(2 * y) * W + 2 * x] = src.at<uchar>(y, x);
+
+    dcciStep(I, W, H, 1);   // must finish before step 2
+    dcciStep(I, W, H, 2);
+
+    cv::Mat dst(H, W, CV_8UC1);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            dst.at<uchar>(y, x) = static_cast<uchar>(std::round(I[(size_t)y * W + x]));
+    return dst;
+}
+
+// Manual bicubic (Catmull-Rom), used only as a comparison method.
+// Corner-aligned mapping: for newW = 2w-1 the original pixels land on the even grid positions.
+inline float cubicWeight(float d) {
+    d = std::abs(d);
+    if (d <= 1.0f) return 1.5f * d * d * d - 2.5f * d * d + 1.0f;
+    else if (d < 2.0f) return -0.5f * d * d * d + 2.5f * d * d - 4.0f * d + 2.0f;
+    return 0.0f;
+}
+
+cv::Mat manualBicubicResize(const cv::Mat& src, int newWidth, int newHeight) {
+    cv::Mat dst(newHeight, newWidth, CV_8UC1);
+    float scaleX = static_cast<float>(src.cols - 1) / (newWidth - 1);
+    float scaleY = static_cast<float>(src.rows - 1) / (newHeight - 1);
+
+    for (int y = 0; y < newHeight; ++y) {
+        for (int x = 0; x < newWidth; ++x) {
+            float srcX = x * scaleX, srcY = y * scaleY;
+            int x0 = static_cast<int>(std::floor(srcX));
+            int y0 = static_cast<int>(std::floor(srcY));
+            float dx = srcX - x0, dy = srcY - y0;
+            float sum = 0.0f;
+            for (int m = -1; m <= 2; ++m) {
+                int sy = std::clamp(y0 + m, 0, src.rows - 1);
+                float wy = cubicWeight(m - dy);
+                for (int n = -1; n <= 2; ++n) {
+                    int sx = std::clamp(x0 + n, 0, src.cols - 1);
+                    sum += src.at<uchar>(sy, sx) * cubicWeight(n - dx) * wy;
+                }
+            }
+            dst.at<uchar>(y, x) = static_cast<uchar>(std::clamp(std::round(sum), 0.0f, 255.0f));
+        }
+    }
+    return dst;
+}
+
+// Quality metric: PSNR in dB (higher = closer to the reference).
+double computePSNR(const cv::Mat& a, const cv::Mat& b) {
+    double mse = 0.0;
+    for (int y = 0; y < a.rows; ++y)
+        for (int x = 0; x < a.cols; ++x) {
+            double d = (double)a.at<uchar>(y, x) - (double)b.at<uchar>(y, x);
+            mse += d * d;
+        }
+    mse /= (double)a.rows * a.cols;
+    if (mse == 0.0) return 99.0;
+    return 10.0 * std::log10(255.0 * 255.0 / mse);
+}
+
+// Manual grayscale conversion (imread returns channels in B, G, R order)
+static cv::Mat toGray(const cv::Mat& color) {
+    cv::Mat gray(color.rows, color.cols, CV_8UC1);
+    for (int y = 0; y < color.rows; ++y)
+        for (int x = 0; x < color.cols; ++x) {
+            const cv::Vec3b p = color.at<cv::Vec3b>(y, x);
+            gray.at<uchar>(y, x) = static_cast<uchar>(0.114f * p[0] + 0.587f * p[1] + 0.299f * p[2] + 0.5f);
+        }
+    return gray;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::cerr << "Usage: " << argv[0] << " <input_image> [output_image | -] [repeats] [psnr]" << std::endl;
+        return 1;
+    }
+    const std::string path = argv[1];
+    const std::string outPath = argc > 2 ? argv[2] : "-";
+    const int repeats = argc > 3 ? std::max(1, std::atoi(argv[3])) : 1;
+    const bool doPsnr = argc > 4 && std::string(argv[4]) == "psnr";
+
+    const cv::Mat color = cv::imread(path);
+    if (color.empty() || color.cols < 3 || color.rows < 3) {
+        std::cerr << "Error: need a readable image of at least 3x3: " << path << std::endl;
+        return 1;
+    }
+    const cv::Mat img = toGray(color);
+
+    // Timed part: dcciUpscale only (no reading, no saving, no PSNR)
+    std::vector<double> times;
+    cv::Mat out;
+    for (int r = 0; r < repeats; ++r) {
+        auto t0 = std::chrono::steady_clock::now();
+        out = dcciUpscale(img);
+        auto t1 = std::chrono::steady_clock::now();
+        times.push_back(std::chrono::duration<double>(t1 - t0).count());
+    }
+    std::sort(times.begin(), times.end());
+    const double median = times[times.size() / 2];
+    std::cout << "dcci," << path << "," << img.cols << "," << img.rows << "," << median << std::endl;
+
+    if (doPsnr) {
+        // Keep every 2nd pixel, upscale, compare with the original
+        cv::Mat low((img.rows + 1) / 2, (img.cols + 1) / 2, CV_8UC1);
+        for (int y = 0; y < low.rows; ++y)
+            for (int x = 0; x < low.cols; ++x)
+                low.at<uchar>(y, x) = img.at<uchar>(2 * y, 2 * x);
+        cv::Mat ref(2 * low.rows - 1, 2 * low.cols - 1, CV_8UC1);
+        for (int y = 0; y < ref.rows; ++y)
+            for (int x = 0; x < ref.cols; ++x)
+                ref.at<uchar>(y, x) = img.at<uchar>(y, x);
+        std::cout << "psnr_dcci," << computePSNR(dcciUpscale(low), ref) << std::endl;
+        std::cout << "psnr_bicubic," << computePSNR(manualBicubicResize(low, ref.cols, ref.rows), ref) << std::endl;
+    }
+
+    if (outPath != "-" && !cv::imwrite(outPath, out)) {
+        std::cerr << "Error: could not save " << outPath << std::endl;
+        return 1;
+    }
+    return 0;
+}
