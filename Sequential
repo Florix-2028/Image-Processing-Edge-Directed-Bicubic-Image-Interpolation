@@ -4,7 +4,7 @@
 // Compile with C++17 (Release, x64).
 // Usage: dcci_seq <input_image> [output_image | -] [repeats] [psnr]
 //   output_image : save the upscaled image here ("-" or omitted = do not save)
-//   repeats      : how many times to run the timed part (default 1); the median is reported
+//   repeats      : how many times to run the timed part (default 3), after one untimed warm-up run; the median is reported
 //   psnr         : add the word "psnr" to also print a quality test (not timed)
 // Result line (stdout):  dcci,<input>,<width>,<height>,<median_seconds>
 #include "opencv2/opencv.hpp"
@@ -168,7 +168,7 @@ int main(int argc, char** argv) {
     }
     const std::string path = argv[1];
     const std::string outPath = argc > 2 ? argv[2] : "-";
-    const int repeats = argc > 3 ? std::max(1, std::atoi(argv[3])) : 1;
+    const int repeats = argc > 3 ? std::max(1, std::atoi(argv[3])) : 3;
     const bool doPsnr = argc > 4 && std::string(argv[4]) == "psnr";
 
     const cv::Mat color = cv::imread(path);
@@ -177,6 +177,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     const cv::Mat img = toGray(color);
+
+    dcciUpscale(img);   // warm-up run, not timed
 
     // Timed part: dcciUpscale only (no reading, no saving, no PSNR)
     std::vector<double> times;
