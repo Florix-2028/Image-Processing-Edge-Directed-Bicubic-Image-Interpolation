@@ -1,1 +1,476 @@
-// CUDA project code
+// EdgeDirectedBicubic -- DCCI upscaling, CUDA version
+// Compile (T4 = sm_75; change -arch for other GPUs):
+//   nvcc -O2 -std=c++17 -arch=sm_75 EdgeDirectedBicubic.cu -o EdgeDirectedBicubic `pkg-config --cflags --libs opencv4`
+// Usage:
+//   ./EdgeDirectedBicubic [input_image] [runs]      (defaults: input.jpg, 3 runs)
+// Output:
+//   output_edb_cuda_<input name>.png   (one file per input image, never overwritten by another image)
+#include "opencv2/opencv.hpp" //opencv read,write,mat
+#include <cuda_runtime.h>   //api
+#include <algorithm>      //min/max/sort
+#include <chrono>       //time
+#include <cmath>        //pow
+#include <cstdio>       //fprintf
+#include <cstdlib>      //exit
+#include <iostream>     //cout
+#include <string>
+#include <vector>
+using namespace std;
+
+// Wrap every CUDA call: if it fails, print the file/line and the error text, then stop.
+// (CUDA functions do not stop the program by themselves, so errors would otherwise go unnoticed.)
+#define CUDA_CHECK(call) do{\
+   cudaError_t err_ = (call); if (err_ != cudaSuccess){\
+     fprintf(stderr,"CUDA error %s at line %d %s\n",__FILE__,__LINE__,cudaGetErrorString(err_));\
+     exit(1);\
+     }\
+    }while(0)
+// Edge decision threshold from the DCCI paper (Zhou et al., 2012): if one direction varies more than 1.15x
+// the other, treat it as an edge and interpolate along the smoother direction only.
+#define EDGE_RATIO 1.15f
+
+//Calculate single-direction cubic interpolation.
+//(x,y) is the target pixel; (ex,ey) is the direction vector, e.g., (1,1) for diagonal, (1,0) for horizontal.
+// __device__: runs on the GPU and can only be called from GPU code.
+// __forceinline__: ask the compiler to paste the body into the caller (no function-call overhead).
+__device__ __forceinline__ float cubicAlong(const float* I, int W, int x,int y,int ex,int ey){
+  //Helper function: Calculate the 1D memory index of the pixel at offset 'k' along the direction (ex,ey).
+  auto at = [&](int k) { return I[(size_t)(y+k*ey) *W + (x+k*ex)];};
+  //Classic cubic convolution weights -1,9,9,-1 (summing to 16). Divide by 16 to normalize the result.
+  // The target pixel sits between the neighbours at offsets -1 and +1; the ones at -3 and +3 refine the curve.
+  return (-at(-3) + 9.0f * at(-1) + 9.0f * at(1) - at(3)) / 16.0f;
+}
+
+//CUDA Kernel: Performs Edge-Directed Bicubic (DCCI) interpolation.
+//Each thread calculates the value of exactly one target pixel.
+// __global__: a kernel. It is launched from the CPU and run by many GPU threads at the same time.
+// step=1 fills the diagonal holes, step=2 fills the horizontal/vertical holes, all in place in one buffer I.
+// Each thread reads only already-known pixels and writes only its own pixel, so threads never conflict.
+__global__ void edbKernel(float* I,int W,int H, int step){
+  //1. Calculate the 2D coordinates (x,y) for the current thread.
+  // Global pixel coordinates = block index * block size + thread index inside the block (one thread per output pixel).
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+  //Boundary check: Ensure the thread doesn't operate outside the image bounds.
+  if (x>=W || y>= H) return;
+
+  //2. Determine if this pixel needs to be calculated in the current step.
+  //Step 1 fills the (odd,odd) holes. Step 2 fills the remaining (odd,even) or (even,odd) holes.
+  const bool isNew = (step == 1)? ((x & 1) && (y & 1)):(((x+y) & 1) == 1);
+  if(!isNew) return; //If it's an original pixel or already filled, let the thread exit early.
+
+  //Helper lambda function to fetch a pixel value using 2D coordinates (xx,yy)
+  auto px = [&](int xx,int yy){return I[(size_t)yy *W + xx];};
+  float value;  //Temporary variable to hold the newly calculated pixel value
+
+  //3. Determine if the pixel is in the "safe interior" area (at least 3 pixels away from the edges).
+  if(x>=3 && x<W-3 && y>=3 && y<H-3){
+    //Define the two interpolation direction vectors
+    //Step1: A(1,1) is a down-right diagonal, B(1,-1) is an up-right diagonal
+    //Step2: A(1,0) is horizontal, B(0,1) is vertical
+    const int ax = 1,ay = (step == 1)?1:0;
+    const int bx = (step == 1)?1:0;
+    const int by = (step == 1)?-1:1;
+
+    float dA = 0.0f,dB = 0.0f; //Directional difference (variance) accumulators
+
+    if(step == 1){
+      //Step1: Compare diagonal differences on a 3x3 grid
+      // 3x3 grid of pixel pairs spaced 2 apart; all of them lie on already-known pixels.
+      for(int j = -2;j<=2;j+=2){
+        for(int i = -2;i<= 2;i+=2){
+          // dA adds up |difference| of each pair along direction A, dB along direction B.
+          // A large sum means the image changes a lot in that direction, so the edge is NOT along it.
+          dA += fabsf(px(x+i-1,y+j-1) - px(x+i+1,y+j+1));
+          dB += fabsf(px(x+i-1,y+j+1) - px(x+i+1,y+j-1));
+        }
+      }
+    }else{
+      //Step2: Compare horizontal and vertical differences on a diamond-shaped neighborhood.
+      for(int j=-2;j<=2;++j){
+        for(int i=-2;i<=2;++i){
+          //Filter: Keep only valid points (Manhattan distance <=2, and (i+j) is even)
+          if(abs(j) + abs(i) > 2 || ((i+j) & 1)) continue;
+          // Each pair is two known pixels on either side of a neighbourhood point.
+          dA += fabsf(px(x+i-1,y+j) - px(x+i+1,y+j)); //horizontal diff
+          dB += fabsf(px(x+i,y+j-1) - px(x+i,y+j+1)); //vertical diff
+        }
+      }
+    }
+
+    //4. Interpolation Decision:
+    //If one direction has significantly larger variance than the other, follow the smoother direction.
+    if((1.0f+dA) / (1.0f+dB) > EDGE_RATIO)
+      value = cubicAlong(I,W,x,y,bx,by); //A is too rough, use B direction
+    else if((1.0f+dB) / (1.0f+dA) > EDGE_RATIO)
+      value = cubicAlong(I,W,x,y,ax,ay); //B is too rough, use A direction
+    else{
+      //If both directions are similar, blend them using a weighted average (5th power of the differences).
+      // Computed in double because dA^5 becomes very large; the weights are normalised by (wA+wB) below.
+      const double wA = 1.0/(1.0 + pow((double)dA,5.0));
+      const double wB = 1.0/(1.0 + pow((double)dB,5.0));
+      value = (float)((wA * cubicAlong(I,W,x,y,ax,ay) + wB * cubicAlong(I,W,x,y,bx,by)) / (wA+wB));
+    }
+  }else{
+    //5. Border handling: simple average of the nearest valid neighbors.
+    const int N1[4][2] = {{1,1},{1,-1},{-1,1},{-1,-1}}; //Diagonal neighbors (for step1)
+    const int N2[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};  //Cross neighbors (for step2)
+    float sum = 0.0f;
+    int cnt = 0;
+    for(int k = 0;k<4;++k){
+      const int nx = x + (step == 1 ?N1[k][0]:N2[k][0]);
+      const int ny = y + (step == 1 ?N1[k][1]:N2[k][1]);
+      if(nx >=0&& nx <W && ny >=0 && ny <H){
+        sum += px(nx,ny);
+        ++cnt;
+      }
+    }
+    value = sum / cnt;
+  }
+
+  //6. Clamp the final value to [0,255] and write it back to memory.
+  I[(size_t)y*W+x] = fminf(255.0f,fmaxf(0.0f,value));
+}
+
+//kernelMs: kernel-only time; totalMs: H2D + kernels + D2H
+// Host (CPU) function: prepares the data, launches the two kernels on the GPU and copies the result back.
+// bx,by = threads per block in x and y. kernelMs/totalMs are optional outputs for timing (nullptr = not needed).
+cv::Mat edbUpscaleCUDA(const cv::Mat& src, int bx = 16,int by = 16,float* kernelMs = nullptr,float* totalMs = nullptr){
+  // n original pixels have n-1 gaps; one new pixel per gap gives 2n-1 pixels per side (not 2n).
+  const int W = 2*src.cols-1,H = 2*src.rows-1;
+  // CPU buffer for the upscaled image as float. The zeros are placeholders for the pixels the GPU will fill in.
+  vector<float> h((size_t)W*H,0.0f);
+  // Copy the original pixels to the even/even positions (2y,2x); every other position is a hole to interpolate.
+  for(int y = 0;y<src.rows;++y){
+    for(int x = 0;x<src.cols;++x){
+      h[(size_t)(2*y)*W+2*x] = src.at<uchar>(y,x);
+    }
+  }
+  // Size of the whole upscaled image in bytes (a float is 4 bytes).
+  const size_t bytes = (size_t)W*H*sizeof(float);
+  // Pointer to GPU (device) memory, allocated by cudaMalloc below.
+  float* d = nullptr;
+  CUDA_CHECK(cudaMalloc(&d,bytes));
+  // Each block has bx*by threads. The grid has enough blocks to cover the whole W x H output
+  // ((W+bx-1)/bx rounds up so the last partial block is included).
+  dim3 block(bx,by);
+  dim3 grid((W+block.x-1) / block.x,(H+block.y-1)/block.y);
+  // CUDA events are timestamps recorded on the GPU: t0 before the copy in, t1 after it (kernels start),
+  // t2 after the kernels, t3 after the copy out. t1-t2 = kernels only, t0-t3 = copy in + kernels + copy out.
+  cudaEvent_t t0,t1,t2,t3;
+  CUDA_CHECK(cudaEventCreate(&t0));
+  CUDA_CHECK(cudaEventCreate(&t1));
+  CUDA_CHECK(cudaEventCreate(&t2));
+  CUDA_CHECK(cudaEventCreate(&t3));
+  CUDA_CHECK(cudaEventRecord(t0));
+  // H2D = host-to-device: copy the buffer from CPU memory to GPU memory.
+  CUDA_CHECK(cudaMemcpy(d,h.data(),bytes,cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaEventRecord(t1));
+  // <<<grid,block>>> launches the kernel with that many blocks and threads.
+  // Both launches use the same (default) stream, so kernel 2 starts only after kernel 1 has finished.
+  edbKernel<<<grid,block>>>(d,W,H,1); //step2 reads step1 result (same stream => ordered)
+  edbKernel<<<grid,block>>>(d,W,H,2);
+  // Checks that the launches were accepted (errors while the kernels run show up at the next CUDA call).
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaEventRecord(t2));
+  // D2H = device-to-host: copy the result back. This call also waits until both kernels have finished.
+  CUDA_CHECK(cudaMemcpy(h.data(),d,bytes,cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaEventRecord(t3));
+  // Make the CPU wait until the last timestamp t3 has been recorded, so the elapsed times below are valid.
+  CUDA_CHECK(cudaEventSynchronize(t3));
+
+  // a = kernel-only time, b = copy in + kernels + copy out (both in milliseconds).
+  float a =0,b = 0;
+  CUDA_CHECK(cudaEventElapsedTime(&a,t1,t2)); //kernels only
+  CUDA_CHECK(cudaEventElapsedTime(&b,t0,t3)); //H2D + kernels + D2H
+  if(kernelMs) *kernelMs = a;
+  if(totalMs) *totalMs = b;
+
+  // Release GPU memory and events, otherwise they would leak across the repeated runs.
+  CUDA_CHECK(cudaFree(d));
+  CUDA_CHECK(cudaEventDestroy(t0));
+  CUDA_CHECK(cudaEventDestroy(t1));
+  CUDA_CHECK(cudaEventDestroy(t2));
+  CUDA_CHECK(cudaEventDestroy(t3));
+
+  // Convert the float result back to 8-bit gray: round to the nearest integer (values are already clamped to 0..255).
+  cv::Mat dst(H,W,CV_8UC1);
+  for(int y=0;y<H;++y){
+    for(int x = 0;x<W;++x){
+      dst.at<uchar>(y,x) = static_cast<uchar>(round(h[(size_t)y*W+x]));
+    }
+  }
+  return dst;
+}
+
+// ---- Sequential (CPU) reference: the same algorithm as the kernel, written as plain loops. ----
+// Used as the baseline for speedup and to check that the CUDA output is correct.
+static float cubicAlongCPU(const vector<float>& I, int W,int x,int y,int ex,int ey){
+  auto at = [&](int k){ return I[(size_t)(y+k*ey)*W+(x+k*ex)];};
+  return (-at(-3) + 9.0f*at(-1)+9.0f*at(1)-at(3)) / 16.0f;
+}
+
+// One pass (step 1 or 2) over the whole image, one pixel at a time; a mirror of edbKernel.
+static void edbStepCPU(vector<float>& I, int W,int H, int step){
+  auto px = [&](int x, int y){ return I[(size_t)y*W+x];};
+  // These two nested loops take the place of the GPU's many parallel threads.
+  for(int y=0;y<H;++y){
+    for(int x = 0;x<W;++x){
+      const bool isNew = step == 1?((x&1)&&(y&1)):(((x+y)&1) == 1);
+      if(!isNew) continue;
+      float value;
+      if (x >= 3 && x < W - 3 && y >= 3 && y < H - 3) {
+          const int ax = 1, ay = step == 1 ? 1 : 0;
+          const int bx = step == 1 ? 1 : 0;
+          const int by = step == 1 ? -1 : 1;
+          float dA = 0.0f, dB = 0.0f;
+          if (step == 1) {
+              for (int j = -2; j <= 2; j += 2)
+                  for (int i = -2; i <= 2; i += 2) {
+                      dA += fabs(px(x + i - 1, y + j - 1) - px(x + i + 1, y + j + 1));
+                      dB += fabs(px(x + i - 1, y + j + 1) - px(x + i + 1, y + j - 1));
+                  }
+          } else {
+              for (int j = -2; j <= 2; ++j)
+                  for (int i = -2; i <= 2; ++i) {
+                      if (abs(i) + abs(j) > 2 || ((i + j) & 1)) continue;
+                      dA += fabs(px(x + i - 1, y + j) - px(x + i + 1, y + j));
+                      dB += fabs(px(x + i, y + j - 1) - px(x + i, y + j + 1));
+                  }
+          }
+          if ((1.0f + dA) / (1.0f + dB) > EDGE_RATIO)
+              value = cubicAlongCPU(I, W, x, y, bx, by);
+          else if ((1.0f + dB) / (1.0f + dA) > EDGE_RATIO)
+              value = cubicAlongCPU(I, W, x, y, ax, ay);
+          else {
+              const double wA = 1.0 / (1.0 + pow((double)dA, 5));
+              const double wB = 1.0 / (1.0 + pow((double)dB, 5));
+              value = (float)((wA * cubicAlongCPU(I, W, x, y, ax, ay) +
+                                wB * cubicAlongCPU(I, W, x, y, bx, by)) / (wA + wB));
+          }
+      } else {
+          static const int N1[4][2] = { {1,1},{1,-1},{-1,1},{-1,-1} };
+          static const int N2[4][2] = { {1,0},{-1,0},{0,1},{0,-1} };
+          float sum = 0.0f; int cnt = 0;
+          for (int k = 0; k < 4; ++k) {
+              const int* n = step == 1 ? N1[k] : N2[k];
+              int nx = x + n[0], ny = y + n[1];
+              if (nx >= 0 && nx < W && ny >= 0 && ny < H) { sum += px(nx, ny); ++cnt; }
+          }
+          value = sum / cnt;
+      }
+      I[(size_t)y * W + x] = min(255.0f,max(0.0f, value));
+    }
+  }
+}
+
+// Group's sequential implementation (same algorithm as ParallelAssignment.cpp). Kept here only as the baseline for timing and the correctness check.
+// Sequential upscaler: build buffer, run step 1 then step 2, convert to uchar.
+// It covers the same work as edbUpscaleCUDA, so the two can be timed fairly end-to-end.
+cv::Mat edbUpscaleCPU(const cv::Mat& src){
+  const int W = 2*src.cols-1,H = 2*src.rows - 1;
+  vector<float> I((size_t)W*H,0.0f);
+  for(int y=0;y<src.rows;++y){
+    for(int x=0;x<src.cols;++x){
+      I[(size_t)(2*y)*W+2*x] = src.at<uchar>(y,x);
+    }
+  }
+  edbStepCPU(I,W,H,1);
+  edbStepCPU(I,W,H,2);
+  cv::Mat dst(H,W,CV_8UC1);
+  for(int y = 0;y<H;++y){
+    for(int x = 0;x<W;++x){
+      dst.at<uchar>(y,x) = static_cast<uchar>(round(I[(size_t)y*W+x]));
+    }
+  }
+  return dst;
+}
+
+// PSNR in dB between two 8-bit images: 10*log10(255^2 / MSE). Higher means more similar.
+static double computePSNR(const cv::Mat& a, const cv::Mat& b){
+  double mse = 0.0;
+  for(int y = 0;y<a.rows;++y){
+    for(int x = 0;x<a.cols;++x){
+      double d = (double)a.at<uchar>(y,x) - (double)b.at<uchar>(y,x);
+      mse += d*d;
+    }
+  }
+  mse /= (double)a.rows*a.cols;
+  if(mse == 0.0) return 99.0; //identical images (capped, avoids infinity)
+  return 10.0 * log10(255.0*255.0/mse);
+}
+
+// Colour (BGR) to gray with standard luma weights (0.114 B, 0.587 G, 0.299 R); +0.5 rounds to the nearest value.
+// The algorithm then works on this single gray channel.
+static cv::Mat toGray(const cv::Mat& color){
+  cv::Mat gray(color.rows,color.cols,CV_8UC1);
+  for(int y=0;y<color.rows;++y){
+    for(int x = 0;x<color.cols;++x){
+      const cv::Vec3b p =color.at<cv::Vec3b>(y,x);
+      gray.at<uchar>(y,x) = static_cast<uchar>(0.114f*p[0] + 0.587f * p[1] +0.299f *p[2] +0.5f);
+    }
+  }
+  return gray;
+}
+
+// ---- statistics helpers (mean / sample standard deviation / median) ----
+// Only the mean is printed at the moment; sd and median are kept in case they are needed.
+struct Stat { double mean, sd, median; };
+static Stat stats(vector<double> v){
+  Stat s{0,0,0};
+  if(v.empty()) return s;
+  double sum = 0; for(double x : v) sum += x;
+  s.mean = sum / v.size();
+  if(v.size() > 1){
+    double ss = 0; for(double x : v) ss += (x - s.mean)*(x - s.mean);
+    s.sd = sqrt(ss / (v.size() - 1));
+  }
+  sort(v.begin(), v.end());
+  s.median = (v.size() % 2) ? v[v.size()/2] : 0.5*(v[v.size()/2 - 1] + v[v.size()/2]);
+  return s;
+}
+
+// "dir/name.ext" -> "name"
+static string stemOf(const string& path){
+  size_t slash = path.find_last_of("/\\");
+  string base = (slash == string::npos) ? path : path.substr(slash + 1);
+  size_t dot = base.find_last_of('.');
+  return (dot == string::npos) ? base : base.substr(0, dot);
+}
+
+// Program flow: load image -> gray -> time sequential -> time CUDA -> compare outputs -> PSNR -> block-size test -> save image.
+int main(int argc,char** argv){
+  // argv[1] = image path, argv[2] = number of timed runs (default 3).
+  const string path = argc > 1? argv[1]:"input.jpg";
+  int runs = argc > 2 ? atoi(argv[2]) : 3;
+  if(runs < 1) runs = 1;
+  const bool batch = argc > 3 && string(argv[3]) == "batch";
+  // Image name without folder and extension; used to name the output file.
+  const string stem = stemOf(path);
+
+  const cv::Mat color = cv::imread(path);
+  if(color.empty()||color.cols<3||color.rows<3){
+    cerr << "Error: need a readable image of at least 3x3: " << path << endl;
+    return 1;
+  }
+  const cv::Mat img = toGray(color);
+
+  // Make sure a GPU is available and print its name.
+  int devCount = 0;
+  CUDA_CHECK(cudaGetDeviceCount(&devCount));
+  if(devCount == 0){ cerr<<"No CUDA device found\n"; return 1;}
+  cudaDeviceProp prop;
+  CUDA_CHECK(cudaGetDeviceProperties(&prop,0));
+  cout<< "GPU: " << prop.name << " | Image: " << path << " (" << img.cols << "x" << img.rows
+      << ") | " << runs << " runs each (+1 warm-up)\n";
+
+  // ---- sequential baseline: 1 warm-up + `runs` timed runs ----
+  cv::Mat outSeq;
+  vector<double> seqMs;
+  if(!batch){
+    outSeq = edbUpscaleCPU(img); //warm-up, not timed
+    for(int r=0;r<runs;++r){
+      auto c0 = chrono::steady_clock::now();
+      outSeq = edbUpscaleCPU(img);
+      auto c1 = chrono::steady_clock::now();
+      seqMs.push_back(chrono::duration<double,milli>(c1-c0).count());
+    }
+  }
+
+  // ---- CUDA: 1 warm-up + `runs` timed runs ----
+  edbUpscaleCUDA(img); //warm-up: CUDA context / module load, not timed
+  // One value per timed run for each quantity; they are averaged afterwards.
+  vector<double> e2eMs, kerMs, inclMs, xferMs, hostMs;
+  cv::Mat outGpu;
+  for(int r=0;r<runs;++r){
+    float kms = 0, tms = 0;
+    // End-to-end time is measured on the CPU clock around the whole call, so it includes cudaMalloc, buffer building
+    // and conversion. This is the same scope as the sequential timing.
+    auto e0 = chrono::steady_clock::now();
+    // 16x16 = 256 threads per block is the setting used for the main measurements.
+    outGpu = edbUpscaleCUDA(img,16,16,&kms,&tms);
+    auto e1 = chrono::steady_clock::now();
+    const double e2e = chrono::duration<double,milli>(e1-e0).count();
+    e2eMs.push_back(e2e);
+    kerMs.push_back(kms);                 //kernel 1 + kernel 2
+    inclMs.push_back(tms);                //H2D + kernels + D2H
+    xferMs.push_back((double)tms - kms);  //H2D + D2H
+    hostMs.push_back(e2e - tms);          //cudaMalloc/Free, buffer build, uchar conversion, ...
+  }
+
+  // Average of each list of timed runs.
+  const Stat sSeq = stats(seqMs), sE2e = stats(e2eMs), sKer = stats(kerMs),
+             sXfer = stats(xferMs), sHost = stats(hostMs);
+  // One result line for run_experiments.py: dcci,<file>,<width>,<height>,<seconds>
+  printf("dcci,%s,%d,%d,%.6f\n", path.c_str(), img.cols, img.rows, sE2e.median / 1000.0);
+  if(batch) return 0;   // skip printing, correctness, PSNR, block-size test and saving 
+  const double outMP = (double)outGpu.cols * outGpu.rows / 1e6; //output megapixels
+  // Throughput = output megapixels per second.
+  const double tpSeq = outMP / (sSeq.mean / 1000.0);
+  const double tpE2e = outMP / (sE2e.mean / 1000.0);
+
+  // Report: transfer = incl. transfer - kernel, host-side = end-to-end - incl. transfer, so kernel + transfer + host-side = end-to-end.
+  printf("\n=== Time (ms, average of %d runs) ===\n", runs);
+  printf("Sequential      : %.2f\n", sSeq.mean);
+  printf("CUDA end-to-end : %.2f\n", sE2e.mean);
+  printf("  kernel        : %.2f\n", sKer.mean);
+  printf("  transfer      : %.2f\n", sXfer.mean);
+  printf("  host-side     : %.2f\n", sHost.mean);
+  // Speedup = sequential time / CUDA time. End-to-end is the like-for-like figure; kernel-only ignores transfer and host work.
+  printf("\nSpeedup (end-to-end): %.2fx   (kernel-only: %.2fx)\n", sSeq.mean / sE2e.mean, sSeq.mean / sKer.mean);
+  printf("Throughput (output MP/s): sequential %.1f | CUDA %.1f\n", tpSeq, tpE2e);
+
+  // ---- correctness: CUDA vs sequential ----
+  // Compare pixel by pixel. A difference of 1 grey level can come from floating-point rounding differing between GPU and CPU.
+  cv::Mat diff;
+  cv::absdiff(outSeq,outGpu,diff);
+  double maxDiff = 0;
+  cv::minMaxLoc(diff,nullptr,&maxDiff);
+  const int mismatch = cv::countNonZero(diff);
+  if(mismatch == 0) printf("\nCorrectness: CUDA output is identical to sequential\n");
+  else printf("\nCorrectness: %d pixels differ from sequential (max difference %.0f)\n", mismatch, maxDiff);
+
+  // ---- image quality vs ground truth (downsample by 2, upscale back, compare with the original) ----
+  // low = the original with every second row and column removed (a half-size version).
+  cv::Mat low((img.rows+1)/2,(img.cols+1)/2,CV_8UC1);
+  for(int y=0;y<low.rows;++y){
+    for(int x = 0;x<low.cols;++x){
+      low.at<uchar>(y,x) = img.at<uchar>(2*y,2*x);
+    }
+  }
+  // ref = the part of the original that matches the size of the upscaled low image (2n-1); used as ground truth.
+  cv::Mat ref(2*low.rows-1,2*low.cols-1,CV_8UC1);
+  for(int y=0;y<ref.rows;++y){
+    for(int x = 0;x<ref.cols;++x){
+      ref.at<uchar>(y,x) = img.at<uchar>(y,x);
+    }
+  }
+  // Upscale low with CUDA and compare with ref. Pixels copied unchanged (1/4 of the image) raise the PSNR slightly.
+  printf("Image quality (PSNR vs original): %.2f dB\n", computePSNR(edbUpscaleCUDA(low),ref));
+
+  // ---- block-size experiment: kernel-only, average ----
+  // Block shapes to test (threads in x, threads in y). 32 in x = one full warp per block row.
+  const int cfg[][2] = {{8,8},{16,16},{32,8},{32,16},{32,32}};
+  printf("\n=== Block size (kernel-only, ms, average) ===\n");
+  for(auto& c: cfg){
+    // Repeat `runs` times for each shape and keep the kernel-only times.
+    vector<double> ks;
+    for(int r=0;r<runs;++r){
+      float k=0; edbUpscaleCUDA(img,c[0],c[1],&k,nullptr);
+      ks.push_back(k);
+    }
+    const Stat sb = stats(ks);
+    printf(" %2dx%-2d: %.2f\n", c[0], c[1], sb.mean);
+  }
+
+  // ---- save output (name contains the input name, so images never overwrite each other) ----
+  const string outName = "output_edb_cuda_" + stem + ".png";
+  if(!cv::imwrite(outName,outGpu)){
+    cerr << "Error: could not save " << outName << "\n";
+    return 1;
+  }
+  printf("\nSaved: %s\n", outName.c_str());
+  return 0;
+}
+
