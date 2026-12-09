@@ -14,21 +14,9 @@
 // Build (Linux / Colab):
 //   mpic++ -O2 -std=c++17 dcci_mpi.cpp -o dcci_mpi `pkg-config --cflags --libs opencv4`
 //
-// Usage (same style as dcci_seq and dcci_omp):
-//   mpirun -np <P> ./dcci_mpi <input> [output.png | -] [repeats] [psnr] [check=<ref.png>] [detail=<file.csv>]
-//     output.png    : save the upscaled image ("-" or omitted = do not save)
-//     repeats       : number of timed runs (default 3), after one untimed warm-up run; the MEDIAN is reported (use an odd number)
-//     psnr          : also print PSNR of DCCI and bicubic (not timed)
-//     check=<ref>   : compare the result pixel by pixel with <ref>, the PNG written by dcci_seq
-//     detail=<file> : append one row (compute time, communication time, imbalance, ...) to this CSV file
-//   On a machine with fewer cores than ranks add --oversubscribe (OpenMPI); speedups are then not meaningful.
-//
 // Result line (stdout, rank 0):  dcci,<input>,<width>,<height>,<median_seconds>
 //   (width/height = INPUT image size; time = Bcast + build + both steps + halo exchange + conversion + Gatherv)
-//
-// Example:
-//   ./dcci_seq    Dataset/image1_1024x1024.png ref.png 5
-//   mpirun -np 4 ./dcci_mpi Dataset/image1_1024x1024.png out.png 5 psnr check=ref.png
+
 #include <mpi.h>
 #include "opencv2/opencv.hpp"
 #include <algorithm>
@@ -53,14 +41,14 @@ struct Slab {
     float& at(int x, int y) { return d[(size_t)(y - start + HALO) * W + x]; }   // takes GLOBAL coordinates
 };
 
-// 4-point cubic convolution at the midpoint, along direction (ex,ey)
+// 4 point cubic convolution at the midpoint, along direction (ex,ey)
 static float cubicAlong(Slab& S, int x, int y, int ex, int ey) {
     auto at = [&](int k) { return S.at(x + k * ex, y + k * ey); };
     return (-at(-3) + 9.0f * at(-1) + 9.0f * at(1) - at(3)) / 16.0f;
 }
 
 // step 1 fills (odd,odd) pixels along the diagonals, step 2 fills the rest horizontally/vertically.
-// Same per-pixel logic as the sequential program; only the rows owned by this rank are visited.
+// Same per pixel logic as the sequential program; only the rows owned by this rank are visited.
 static void dcciStep(Slab& S, int step) {
     const int W = S.W, H = S.H;
     auto px = [&](int x, int y) { return S.at(x, y); };
@@ -149,7 +137,7 @@ static cv::Mat toGray(const cv::Mat& color) {
 }
 
 // ---------------------------------------------------------------------------
-// Comparison method and quality metric (used only for the optional "psnr" test, rank 0 only, not timed)
+// Comparison method and quality metric (used only for the PSNR test, rank 0 only, not timed)
 // ---------------------------------------------------------------------------
 static inline float cubicWeight(float d) {
     d = std::abs(d);
@@ -337,7 +325,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // ---- warm-up run (not timed): same as dcci_seq, dcci_omp and the CUDA version ----
+    // ---- warm-up run (not timed) ----
     // Every rank must call it because runDcci contains collective operations.
     {
         cv::Mat warm;
@@ -363,7 +351,7 @@ int main(int argc, char** argv) {
     MPI_Gather(&myComp, 1, MPI_DOUBLE, allComp.data(), 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Gather(&myComm, 1, MPI_DOUBLE, allComm.data(), 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
-    // ---- optional quality test (PSNR): keep every 2nd pixel, upscale in parallel, compare with the original ----
+    // ---- quality test (PSNR): keep every 2nd pixel, upscale in parallel, compare with the original ----
     double psnrDcci = 0.0, psnrBicubic = 0.0;
     bool psnrDone = false;
     if (doPsnr) {
