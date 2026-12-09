@@ -1,0 +1,133 @@
+"""Create report-ready performance graphs from run_experiments.py output.
+
+Usage: py plot_results.py results.csv --out graphs
+Requires pandas and matplotlib. The main comparison uses decoded pixel count
+(width * height), not compressed file bytes. Each plotted point is the median
+across images with the same pixel count.
+"""
+import argparse
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import pandas as pd
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("csv", nargs="?", default="results.csv")
+parser.add_argument("--out", default="graphs")
+args = parser.parse_args()
+
+source = Path(args.csv)
+if not source.is_file():
+    raise SystemExit(f"Results CSV not found: {source}")
+df = pd.read_csv(source)
+required = {"label", "file", "width", "height", "pixels", "file_bytes", "threads", "seconds"}
+missing = required - set(df.columns)
+if missing:
+    raise SystemExit(f"CSV missing columns: {', '.join(sorted(missing))}")
+for col in ("width", "height", "pixels", "file_bytes", "threads", "seconds"):
+    df[col] = pd.to_numeric(df[col], errors="coerce")
+df = df.dropna(subset=["label", "pixels", "threads", "seconds"])
+df = df[(df.pixels > 0) & (df.seconds > 0)]
+if df.empty:
+    raise SystemExit("No valid result rows")
+
+out = Path(args.out)
+out.mkdir(parents=True, exist_ok=True)
+labels = list(dict.fromkeys(df.label.astype(str)))
+if "seq" not in labels:
+    print("WARNING: no 'seq' label; speedup plots will be omitted")
+
+# Aggregate repeated runs and multiple images of the same decoded pixel count.
+summary = (df.groupby(["label", "threads", "pixels"], as_index=False)
+             .agg(seconds=("seconds", "median"), file_bytes=("file_bytes", "median"),
+                  image_count=("file", "nunique")))
+summary.to_csv(out / "summary_by_pixel_count.csv", index=False)
+
+def finish(name):
+    plt.tight_layout()
+    plt.savefig(out / f"{name}.png", dpi=180, bbox_inches="tight")
+    plt.close()
+
+def plot_by_pixels(metric, ylabel, title, filename):
+    fig, ax = plt.subplots(figsize=(8, 5))
+    for label in labels:
+        rows = summary[summary.label == label].copy()
+        # Select each parallel implementation's fastest tested thread/process count,
+        # and show that count in its legend; seq always uses its recorded setting.
+        chosen = []
+        for pixels, group in rows.groupby("pixels"):
+            if label == "seq":
+                chosen.append(group.sort_values("seconds").iloc[0])
+            else:
+                chosen.append(group.sort_values("seconds").iloc[0])
+        if not chosen:
+            continue
+        plotted = pd.DataFrame(chosen).sort_values("pixels")
+        thread_vals = sorted(plotted.threads.unique())
+        suffix = " (best tested configuration)" if label != "seq" else ""
+        ax.plot(plotted.pixels, plotted[metric], marker="o", linewidth=1.5,
+                label=f"{label}{suffix}")
+    ax.set_xscale("log");
+    if metric == "seconds":
+        ax.set_yscale("log")
+    ax.set_xlabel("Input image size (pixels = width × height)")
+    ax.set_ylabel(ylabel); ax.set_title(title)
+    ax.grid(True, which="both", alpha=.25); ax.legend(fontsize=8)
+    finish(filename)
+
+plot_by_pixels("seconds", "Median execution time (s)",
+               "Execution time vs. image size", "execution_time_vs_pixels")
+
+# Speedup against sequential, using best observed parallel time per pixel count.
+if "seq" in labels:
+    base = (summary[summary.label == "seq"].groupby("pixels").seconds.min())
+    fig, ax = plt.subplots(figsize=(8, 5))
+    for label in labels:
+        if label == "seq":
+            continue
+        rows = summary[summary.label == label].copy()
+        fastest = rows.loc[rows.groupby("pixels").seconds.idxmin()].copy()
+        fastest["speedup"] = fastest.apply(lambda r: base.get(r.pixels, float("nan")) / r.seconds, axis=1)
+        fastest = fastest.dropna(subset=["speedup"]).sort_values("pixels")
+        if not fastest.empty:
+            ax.plot(fastest.pixels, fastest.speedup, marker="o", label=f"{label} (best tested configuration)")
+    ax.axhline(1, color="gray", linestyle="--", linewidth=1, label="sequential baseline")
+    ax.set_xscale("log"); ax.set_xlabel("Input image size (pixels = width × height)")
+    ax.set_ylabel("Speedup (sequential time / parallel time)")
+    ax.set_title("Speedup vs. image size"); ax.grid(True, which="both", alpha=.25); ax.legend(fontsize=8)
+    finish("speedup_vs_pixels")
+
+# Thread/process scaling for the largest image by pixel count, per implementation.
+largest = df.pixels.max()
+fig, ax = plt.subplots(figsize=(8, 5))
+plotted_any = False
+for label in labels:
+    if label == "seq":
+        continue
+    rows = summary[(summary.label == label) & (summary.pixels == largest)].copy()
+    if rows.threads.nunique() < 2:
+        continue
+    rows = rows.groupby("threads", as_index=False).seconds.median().sort_values("threads")
+    baseline = rows.loc[rows.threads == rows.threads.min(), "seconds"].iloc[0]
+    ax.plot(rows.threads, baseline / rows.seconds, marker="o", label=label)
+    plotted_any = True
+if plotted_any:
+    ax.set_xlabel("Threads / MPI processes"); ax.set_ylabel("Speedup vs. 1-worker run")
+    ax.set_title(f"Worker-count scaling ({int(largest):,} pixels)")
+    ax.grid(True, alpha=.25); ax.legend(); finish("speedup_vs_workers")
+else:
+    plt.close()
+
+# A separate, explicitly labeled view of compressed input file sizes.
+fig, ax = plt.subplots(figsize=(8, 5))
+for label in labels:
+    rows = df[df.label == label]
+    ax.scatter(rows.file_bytes, rows.seconds, s=15, alpha=.65, label=label)
+ax.set_xscale("log"); ax.set_yscale("log")
+ax.set_xlabel("Compressed input file size (bytes)"); ax.set_ylabel("Execution time (s)")
+ax.set_title("Execution time vs. compressed file size (supplementary)")
+ax.grid(True, which="both", alpha=.25); ax.legend(); finish("execution_time_vs_file_bytes")
+
+print(f"Saved report graphs and summary CSV to {out.resolve()}")
