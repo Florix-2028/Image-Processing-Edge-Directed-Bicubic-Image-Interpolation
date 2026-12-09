@@ -1,0 +1,99 @@
+"""Batch-run image processing programs and record one comparable CSV.
+
+Every executable must print a line:
+    dcci,<input>,<width>,<height>,<seconds>
+
+Examples (PowerShell):
+  py run_experiments.py --exe ./dcci_seq.exe --label seq --data ./out --csv results.csv
+  py run_experiments.py --exe ./EdgeDirectedBicubic.exe --label cuda --args "{input} {repeats} batch" --data ./out --csv results.csv
+  py run_experiments.py --exe ./dcci_omp.exe --label omp --threads 1,2,4,8 --args "{input} - {repeats}" --data ./out --csv results.csv
+  py run_experiments.py --exe mpiexec --label mpi --threads 1,2,4,8 --args "-n {threads} ./dcci_mpi.exe {input} {repeats}" --data ./out --csv results.csv
+
+For OpenMP, set --args to your program's actual CLI. OMP_NUM_THREADS is also set.
+For MPI, set --exe to the launcher and include -n {threads} in --args.
+"""
+import argparse
+import csv
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+FIELDS = ["label", "file", "width", "height", "pixels", "file_bytes", "threads", "seconds"]
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--exe", required=True, help="executable or launcher")
+parser.add_argument("--label", required=True, help="seq, cuda, omp, mpi, etc.")
+parser.add_argument("--data", default="out", help="folder containing test images")
+parser.add_argument("--csv", default="results.csv")
+parser.add_argument("--repeats", type=int, default=5)
+parser.add_argument("--threads", default="1", help="comma-separated thread/process counts")
+parser.add_argument("--args", default="{input} - {repeats}", help="CLI after executable; placeholders: {input}, {repeats}, {threads}")
+parser.add_argument("--timeout", type=int, default=1800)
+parser.add_argument("--min-datasets", type=int, default=100, help="warn if fewer unique input images are found; use 0 to disable")
+args = parser.parse_args()
+
+data_dir = Path(args.data)
+if not data_dir.is_dir():
+    sys.exit(f"Dataset folder not found: {data_dir}")
+files = sorted(p for p in data_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+if not files:
+    sys.exit(f"No supported images found in {data_dir}")
+if args.min_datasets and len(files) < args.min_datasets:
+    print(f"WARNING: found {len(files)} images; assignment asks for at least {args.min_datasets}.", file=sys.stderr)
+
+threads = [v.strip() for v in args.threads.split(",") if v.strip()]
+if not threads:
+    sys.exit("--threads must contain at least one value")
+
+csv_path = Path(args.csv)
+csv_path.parent.mkdir(parents=True, exist_ok=True)
+done = set()
+if csv_path.exists() and csv_path.stat().st_size:
+    with csv_path.open(newline="", encoding="utf-8-sig") as stream:
+        for row in csv.DictReader(stream):
+            done.add((row.get("label", ""), row.get("file", ""), row.get("threads", "1")))
+new_file = not csv_path.exists() or csv_path.stat().st_size == 0
+
+with csv_path.open("a", newline="", encoding="utf-8") as stream:
+    writer = csv.DictWriter(stream, fieldnames=FIELDS)
+    if new_file:
+        writer.writeheader()
+    for thread_count in threads:
+        for image in files:
+            key = (args.label, image.name, thread_count)
+            if key in done:
+                continue
+            # Quote the substituted path so folders and filenames containing spaces work.
+            formatted = args.args.format(input=shlex.quote(str(image)), repeats=args.repeats, threads=thread_count)
+            command = [args.exe, *shlex.split(formatted, posix=True)]
+            env = os.environ.copy()
+            env["OMP_NUM_THREADS"] = thread_count
+            try:
+                result = subprocess.run(command, capture_output=True, text=True, timeout=args.timeout, env=env)
+            except subprocess.TimeoutExpired:
+                print(f"TIMEOUT {args.label} {image.name} threads={thread_count}")
+                continue
+            line = next((line for line in result.stdout.splitlines() if line.startswith("dcci,")), None)
+            if result.returncode != 0 or line is None:
+                print(f"FAILED {args.label} {image.name} threads={thread_count}: {result.stderr.strip()[:300]}")
+                continue
+            try:
+                fields = next(csv.reader([line]))
+                if len(fields) != 5:
+                    raise ValueError("expected five comma-separated fields")
+                _, reported_file, width, height, seconds = fields
+                width, height, seconds = int(width), int(height), float(seconds)
+                if width < 1 or height < 1 or seconds <= 0:
+                    raise ValueError("width, height and seconds must be positive")
+            except (ValueError, StopIteration) as error:
+                print(f"BAD RESULT {args.label} {image.name}: {error}; line={line!r}")
+                continue
+            writer.writerow({"label": args.label, "file": image.name, "width": width, "height": height,
+                             "pixels": width * height, "file_bytes": image.stat().st_size,
+                             "threads": thread_count, "seconds": seconds})
+            stream.flush()
+            done.add(key)
+            print(f"{args.label:8s} {image.name:28s} threads={thread_count:>3s} {seconds:.6f} s")
