@@ -228,7 +228,7 @@ int main(int argc, char** argv) {
     }
     const std::string path = argv[1];
     const std::string outName = argc > 2 ? argv[2] : "-";
-    int repeats = argc > 3 ? std::atoi(argv[3]) : 5;
+    int repeats = argc > 3 ? std::atoi(argv[3]) : 3;
     if (repeats < 1) repeats = 1;
     bool doPsnr = false, doCheck = false;
     for (int i = 4; i < argc; ++i) {
