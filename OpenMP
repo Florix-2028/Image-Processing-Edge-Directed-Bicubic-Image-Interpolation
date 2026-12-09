@@ -1,1 +1,295 @@
-//OpenMp project code
+// Edge-directed bicubic upscaling (DCCI) - OpenMP version.
+// D. Zhou, X. Shen, W. Dong, "Image zooming using directional cubic convolution
+// interpolation", IET Image Processing, 2012.
+// OpenCV is used only for image I/O and the cv::Mat container. Output: (2w-1) x (2h-1).
+//
+// Built to work with run_experiments.py:
+//   dcci_omp <input> <output.png | -> [repeats] [psnr] [check]
+//   - the number of threads comes from the OMP_NUM_THREADS environment variable
+//     (run_experiments.py sets it from --threads)
+//   - "-" as the output name means: do not save the image
+//   - prints the line   dcci,<input>,<width>,<height>,<seconds>
+//     (width/height = INPUT image size, seconds = median of <repeats> timed runs)
+//   - optional extras (not timed): "psnr" prints PSNR of DCCI and bicubic,
+//     "check" compares the result with a 1-thread run
+//
+// Example:  py run_experiments.py --exe ./dcci_omp.exe --label omp --threads 1,2,4,8 --args "{input} - {repeats}" --data ./Dataset --csv results.csv
+#include "opencv2/opencv.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <iostream>
+#include <string>
+#include <vector>
+#include <omp.h>
+#include <iomanip>
+
+static const float THRESHOLD = 1.15f;
+
+// Pass the input buffer and calculate the interpolation for a specific direction
+static float cubicAlong(const std::vector<float>& I, int W, int x, int y, int ex, int ey) {
+    auto at = [&](int k) { return I[(size_t)(y + k * ey) * W + (x + k * ex)]; };
+    return (-at(-3) + 9.0f * at(-1) + 9.0f * at(1) - at(3)) / 16.0f;
+}
+
+// Core Algorithm
+static void dcciStep(const std::vector<float>& I_in, std::vector<float>& I_out, int W, int H, int step) {
+    auto px = [&](int x, int y) { return I_in[(size_t)y * W + x]; };
+
+    // === OPENMP PARALLELIZATION ===
+    // Parallelize the outer 'y' loop because each row is independent.
+    // 'schedule(dynamic)' is used because the border pixels (x < 3 or x > W-3)
+    // are skipped quickly, while inner pixels require heavy computation.
+    // Dynamic scheduling balances the workload across threads.
+    // (Change to "schedule(static)" manually to test the alternative)
+#pragma omp parallel for schedule(dynamic)
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const bool isNew = step == 1 ? ((x & 1) && (y & 1)) : (((x + y) & 1) == 1);
+
+            // If it is not a new pixel, just copy it to the output buffer
+            if (!isNew) {
+                I_out[(size_t)y * W + x] = I_in[(size_t)y * W + x];
+                continue;
+            }
+
+            float value;
+            if (x >= 3 && x < W - 3 && y >= 3 && y < H - 3) {
+                const int ax = 1, ay = step == 1 ? 1 : 0;
+                const int bx = step == 1 ? 1 : 0;
+                const int by = step == 1 ? -1 : 1;
+
+                float dA = 0.0f, dB = 0.0f;
+                if (step == 1) {
+                    for (int j = -2; j <= 2; j += 2)
+                        for (int i = -2; i <= 2; i += 2) {
+                            dA += std::fabs(px(x + i - 1, y + j - 1) - px(x + i + 1, y + j + 1));
+                            dB += std::fabs(px(x + i - 1, y + j + 1) - px(x + i + 1, y + j - 1));
+                        }
+                }
+                else {
+                    for (int j = -2; j <= 2; ++j)
+                        for (int i = -2; i <= 2; ++i) {
+                            if (std::abs(i) + std::abs(j) > 2 || ((i + j) & 1)) continue;
+                            dA += std::fabs(px(x + i - 1, y + j) - px(x + i + 1, y + j));
+                            dB += std::fabs(px(x + i, y + j - 1) - px(x + i, y + j + 1));
+                        }
+                }
+
+                if ((1.0f + dA) / (1.0f + dB) > THRESHOLD) {
+                    // A changes a lot: follow B
+                    value = cubicAlong(I_in, W, x, y, bx, by);
+                }
+                else if ((1.0f + dB) / (1.0f + dA) > THRESHOLD) {
+                    // B changes a lot: follow A
+                    value = cubicAlong(I_in, W, x, y, ax, ay);
+                }
+                else {
+                    // No clear edge: blend the two directions
+                    const double wA = 1.0 / (1.0 + std::pow((double)dA, 5));
+                    const double wB = 1.0 / (1.0 + std::pow((double)dB, 5));
+
+                    float interpA = cubicAlong(I_in, W, x, y, ax, ay);
+                    float interpB = cubicAlong(I_in, W, x, y, bx, by);
+                    value = (float)((wA * interpA + wB * interpB) / (wA + wB));
+                }
+            }
+            else {
+                // Border handling: average nearest known neighbours
+                static const int N1[4][2] = { {1,1},{1,-1},{-1,1},{-1,-1} };
+                static const int N2[4][2] = { {1,0},{-1,0},{0,1},{0,-1} };
+                float sum = 0.0f; int cnt = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const int* n = step == 1 ? N1[k] : N2[k];
+                    int nx = x + n[0], ny = y + n[1];
+                    if (nx >= 0 && nx < W && ny >= 0 && ny < H) { sum += px(nx, ny); ++cnt; }
+                }
+                value = sum / cnt;
+            }
+            I_out[(size_t)y * W + x] = std::min(255.0f, std::max(0.0f, value));
+        }
+    }
+}
+
+// Image Loading/Saving
+cv::Mat dcciUpscale(const cv::Mat& src) {
+    const int W = 2 * src.cols - 1, H = 2 * src.rows - 1;
+
+    // Separate buffers (ping-pong). Reuse static vectors to avoid allocation cost.
+    static std::vector<float> I_in;
+    static std::vector<float> I_out;
+
+    I_in.assign((size_t)W * H, 0.0f);
+    I_out.assign((size_t)W * H, 0.0f);
+
+#pragma omp parallel for collapse(2)
+    for (int y = 0; y < src.rows; ++y)
+        for (int x = 0; x < src.cols; ++x)
+            I_in[(size_t)(2 * y) * W + 2 * x] = src.at<uchar>(y, x);
+
+    // Pass 1: Read I_in, Write I_out
+    dcciStep(I_in, I_out, W, H, 1);
+
+    // Pass 2: Read I_out, Write I_in (Ping-Pong)
+    dcciStep(I_out, I_in, W, H, 2);
+
+    cv::Mat dst(H, W, CV_8UC1);
+#pragma omp parallel for collapse(2)
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            dst.at<uchar>(y, x) = static_cast<uchar>(std::round(I_in[(size_t)y * W + x]));
+    return dst;
+}
+
+// Manual bicubic (Catmull-Rom), kept as the comparison method.
+inline float cubicWeight(float d) {
+    d = std::abs(d);
+    if (d <= 1.0f) return 1.5f * d * d * d - 2.5f * d * d + 1.0f;
+    else if (d < 2.0f) return -0.5f * d * d * d + 2.5f * d * d - 4.0f * d + 2.0f;
+    return 0.0f;
+}
+
+cv::Mat manualBicubicResize(const cv::Mat& src, int newWidth, int newHeight) {
+    cv::Mat dst(newHeight, newWidth, CV_8UC1);
+    float scaleX = static_cast<float>(src.cols - 1) / (newWidth - 1);
+    float scaleY = static_cast<float>(src.rows - 1) / (newHeight - 1);
+
+#pragma omp parallel for collapse(2)
+    for (int y = 0; y < newHeight; ++y) {
+        for (int x = 0; x < newWidth; ++x) {
+            float srcX = x * scaleX, srcY = y * scaleY;
+            int x0 = static_cast<int>(std::floor(srcX));
+            int y0 = static_cast<int>(std::floor(srcY));
+            float dx = srcX - x0, dy = srcY - y0;
+            float sum = 0.0f;
+            for (int m = -1; m <= 2; ++m) {
+                int sy = std::clamp(y0 + m, 0, src.rows - 1);
+                float wy = cubicWeight(m - dy);
+                for (int n = -1; n <= 2; ++n) {
+                    int sx = std::clamp(x0 + n, 0, src.cols - 1);
+                    sum += src.at<uchar>(sy, sx) * cubicWeight(n - dx) * wy;
+                }
+            }
+            dst.at<uchar>(y, x) = static_cast<uchar>(std::clamp(std::round(sum), 0.0f, 255.0f));
+        }
+    }
+    return dst;
+}
+
+// Quality metric: PSNR. Higher = closer to the reference.
+double computePSNR(const cv::Mat& a, const cv::Mat& b) {
+    double mse = 0.0;
+
+    // 'reduction(+:mse)' gives each thread a private copy of 'mse' and sums them
+    // safely at the end, which avoids a race condition.
+#pragma omp parallel for collapse(2) reduction(+:mse)
+    for (int y = 0; y < a.rows; ++y)
+        for (int x = 0; x < a.cols; ++x) {
+            double d = (double)a.at<uchar>(y, x) - (double)b.at<uchar>(y, x);
+            mse += d * d;
+        }
+    mse /= (double)a.rows * a.cols;
+    if (mse == 0.0) return 99.0;
+    return 10.0 * std::log10(255.0 * 255.0 / mse);
+}
+
+static cv::Mat toGray(const cv::Mat& color) {
+    cv::Mat gray(color.rows, color.cols, CV_8UC1);
+#pragma omp parallel for collapse(2)
+    for (int y = 0; y < color.rows; ++y)
+        for (int x = 0; x < color.cols; ++x) {
+            const cv::Vec3b p = color.at<cv::Vec3b>(y, x);
+            gray.at<uchar>(y, x) = static_cast<uchar>(0.114f * p[0] + 0.587f * p[1] + 0.299f * p[2] + 0.5f);
+        }
+    return gray;
+}
+
+void checkCorrectness(const cv::Mat& seq_out, const cv::Mat& omp_out) {
+    if (seq_out.rows != omp_out.rows || seq_out.cols != omp_out.cols) {
+        std::cout << "Correctness: FAILED (Image sizes do not match!)\n";
+        return;
+    }
+    int diff_count = 0, max_diff = 0;
+    for (int y = 0; y < seq_out.rows; ++y)
+        for (int x = 0; x < seq_out.cols; ++x) {
+            int diff = std::abs((int)seq_out.at<uchar>(y, x) - (int)omp_out.at<uchar>(y, x));
+            if (diff > 0) { diff_count++; if (diff > max_diff) max_diff = diff; }
+        }
+    if (diff_count == 0)
+        std::cout << "Correctness: OpenMP output is identical to sequential\n";
+    else
+        std::cout << "Correctness: " << diff_count << " pixels differ (max difference " << max_diff << ")\n";
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::cerr << "Usage: dcci_omp <input> <output.png | -> [repeats] [psnr] [check]\n";
+        return 1;
+    }
+    const std::string path = argv[1];
+    const std::string outName = argc > 2 ? argv[2] : "-";
+    int repeats = argc > 3 ? std::atoi(argv[3]) : 5;
+    if (repeats < 1) repeats = 1;
+    bool doPsnr = false, doCheck = false;
+    for (int i = 4; i < argc; ++i) {
+        if (std::string(argv[i]) == "psnr") doPsnr = true;
+        if (std::string(argv[i]) == "check") doCheck = true;
+    }
+
+    const cv::Mat color = cv::imread(path);
+    if (color.empty() || color.cols < 3 || color.rows < 3) {
+        std::cerr << "Error: need a readable image of at least 3x3: " << path << std::endl;
+        return 1;
+    }
+    const cv::Mat img = toGray(color);
+
+    // Threads come from OMP_NUM_THREADS (set by run_experiments.py)
+    const int threads = omp_get_max_threads();
+
+    dcciUpscale(img);   // warm-up run, not timed
+
+    cv::Mat out;
+    std::vector<double> times;
+    for (int i = 0; i < repeats; ++i) {
+        auto t0 = std::chrono::steady_clock::now();
+        out = dcciUpscale(img);
+        auto t1 = std::chrono::steady_clock::now();
+        times.push_back(std::chrono::duration<double>(t1 - t0).count());
+    }
+    std::sort(times.begin(), times.end());
+    const double seconds = times[times.size() / 2];
+
+    std::cout << "threads=" << threads << " repeats=" << repeats << std::endl;
+
+    if (doCheck) {
+        omp_set_num_threads(1);
+        const cv::Mat seq_out = dcciUpscale(img);
+        omp_set_num_threads(threads);
+        checkCorrectness(seq_out, out);
+    }
+
+    if (doPsnr) {
+        // Quality test: keep every 2nd pixel, upscale, compare with the original
+        cv::Mat low((img.rows + 1) / 2, (img.cols + 1) / 2, CV_8UC1);
+        for (int y = 0; y < low.rows; ++y)
+            for (int x = 0; x < low.cols; ++x)
+                low.at<uchar>(y, x) = img.at<uchar>(2 * y, 2 * x);
+        cv::Mat ref(2 * low.rows - 1, 2 * low.cols - 1, CV_8UC1);
+        for (int y = 0; y < ref.rows; ++y)
+            for (int x = 0; x < ref.cols; ++x)
+                ref.at<uchar>(y, x) = img.at<uchar>(y, x);
+        std::cout << std::fixed << std::setprecision(2);
+        std::cout << "PSNR DCCI    : " << computePSNR(dcciUpscale(low), ref) << " dB\n";
+        std::cout << "PSNR bicubic : " << computePSNR(manualBicubicResize(low, ref.cols, ref.rows), ref) << " dB\n";
+    }
+
+    if (outName != "-" && !cv::imwrite(outName, out)) {
+        std::cerr << "Error: could not save " << outName << std::endl;
+        return 1;
+    }
+
+    // The line run_experiments.py reads: dcci,<input>,<width>,<height>,<seconds>
+    std::cout << std::fixed << std::setprecision(6)
+              << "dcci," << path << "," << img.cols << "," << img.rows << "," << seconds << std::endl;
+    return 0;
+}
