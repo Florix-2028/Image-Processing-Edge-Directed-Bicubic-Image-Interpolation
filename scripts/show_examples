@@ -1,0 +1,110 @@
+"""Randomly run an image program on sample images and save a comparison figure.
+
+CUDA example (the CUDA program writes output_edb_cuda_<stem>.png itself):
+  py show_samples.py --exe ./EdgeDirectedBicubic.exe --args "{input} 3" --outname "output_edb_cuda_{stem}.png" --data ./out
+
+Sequential/OpenMP example (program accepts input, output, repeats):
+  py show_samples.py --exe ./dcci_omp.exe --label "DCCI OpenMP" --args "{input} {output} 3" --data ./out
+
+MPI example (program accepts input, output, repeats; adjust executable and flags to your MPI setup):
+  py show_samples.py --exe mpiexec --label "DCCI MPI" --args "-n 4 ./dcci_mpi {input} {output} 3" --data ./out
+
+Each program must produce a readable output image. Use {input}, {output}, and {stem}
+in --args; use --outname if the program chooses its own output filename.
+The figure shows original, output, and matching zoomed crops. The script fails
+without saving the figure unless all selected images were processed successfully.
+Requires Pillow and matplotlib.
+"""
+import argparse
+import os
+import random
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+from PIL import Image
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--exe", required=True)
+parser.add_argument("--data", default="out", help="folder containing sample images")
+parser.add_argument("--n", type=int, default=5, help="number of random images")
+parser.add_argument("--seed", type=int, default=1, help="fixed seed gives repeatable sample picks")
+parser.add_argument("--label", default="Program output", help="name shown above output images")
+parser.add_argument("--show-program-output", action="store_true",
+                    help="print each program's captured stdout/stderr (e.g. timing, speedup, correctness)")
+parser.add_argument("--args", default="{input} {output} 1", help="program arguments; placeholders: {input}, {output}, {stem}")
+parser.add_argument("--outname", default="{output}", help="result path or naming pattern with {stem}")
+parser.add_argument("--crop", type=int, default=64, help="zoom crop size in original pixels")
+parser.add_argument("--save", default="graphs/cuda_random_samples.png")
+args = parser.parse_args()
+
+folder = Path(args.data)
+images = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS) if folder.is_dir() else []
+if args.n < 1:
+    sys.exit("--n must be at least 1")
+if len(images) < args.n:
+    sys.exit(f"Found {len(images)} images in {folder}; cannot randomly select {args.n} distinct images")
+picked = random.Random(args.seed).sample(images, args.n)
+save_path = Path(args.save)
+save_path.parent.mkdir(parents=True, exist_ok=True)
+
+fig, axes = plt.subplots(args.n, 4, figsize=(16, 4 * args.n), squeeze=False)
+failed = []
+for row, source in enumerate(picked):
+    stem = source.stem
+    # A unique temporary destination avoids collisions between same-stem sources.
+    temp_output = Path("graphs") / "tmp" / f"{row}_{stem}_upscaled.png"
+    temp_output.parent.mkdir(parents=True, exist_ok=True)
+    formatted = args.args.format(input=shlex.quote(str(source)), output=shlex.quote(str(temp_output)), stem=stem)
+    command = [args.exe, *shlex.split(formatted, posix=True)]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+    except OSError as error:
+        failed.append(f"{source.name}: {error}")
+        continue
+    if args.show_program_output:
+        print(f"\n===== Program output: {source.name} =====")
+        if result.stdout.strip():
+            print(result.stdout.rstrip())
+        if result.stderr.strip():
+            print(result.stderr.rstrip(), file=sys.stderr)
+    output_name = args.outname.format(output=str(temp_output), stem=stem)
+    output_path = Path(output_name)
+    if not output_path.is_file() or result.returncode != 0:
+        failed.append(f"{source.name}: {result.stderr.strip()[:200] or 'output image not created'}")
+        continue
+
+    original = Image.open(source).convert("L")
+    upscaled = Image.open(output_path).convert("L")
+    scale_x = (upscaled.width - 1) / max(1, original.width - 1)
+    scale_y = (upscaled.height - 1) / max(1, original.height - 1)
+    crop = min(args.crop, original.width, original.height)
+    x0, y0 = (original.width - crop) // 2, (original.height - crop) // 2
+    original_crop = original.crop((x0, y0, x0 + crop, y0 + crop)).resize((crop * 2, crop * 2), Image.Resampling.NEAREST)
+    # This algorithm places source pixels at (2*x, 2*y); crop to the corresponding output region.
+    output_crop = upscaled.crop((round(x0 * scale_x), round(y0 * scale_y),
+                                 round((x0 + crop - 1) * scale_x) + 1,
+                                 round((y0 + crop - 1) * scale_y) + 1))
+    panels = [(original, f"{source.name}\nOriginal {original.width}×{original.height}"),
+              (upscaled, f"{args.label}\n{upscaled.width}×{upscaled.height}"),
+              (original_crop, "Original crop (nearest)"), (output_crop, "Upscaled crop")]
+    for ax, (picture, title) in zip(axes[row], panels):
+        ax.imshow(picture, cmap="gray", vmin=0, vmax=255)
+        ax.set_title(title, fontsize=9)
+        ax.axis("off")
+    print(f"Shown: {source.name} -> {output_path}")
+
+if failed:
+    plt.close(fig)
+    print("Comparison figure not saved because at least one selected image failed:", file=sys.stderr)
+    print("\n".join(f"  {item}" for item in failed), file=sys.stderr)
+    sys.exit(1)
+plt.tight_layout()
+plt.savefig(save_path, dpi=140, bbox_inches="tight")
+plt.close(fig)
+print(f"Saved comparison figure: {save_path}")
