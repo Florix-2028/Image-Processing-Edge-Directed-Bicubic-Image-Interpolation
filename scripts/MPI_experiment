@@ -1,1 +1,340 @@
 
+# ============================================================================
+# DCCI (Edge-Directed Bicubic) upscaling - MPI DEMO: one Colab cell
+#
+# What it does
+#   1. installs OpenMPI + OpenCV (skipped if already present)
+#   2. compiles the group's sequential code and the MPI code from the repo files "Sequential" and "MPI"
+#      (files in the current folder are used first; otherwise the repo is cloned from REPO_URL)
+#   3. picks random images from Dataset/ (names like image1_64x64.png; if the folder is empty it is
+#      cloned from the repo, and if that fails you are asked to upload the images or one .zip)
+#   4. for every image: runs dcci_seq once (baseline time + reference PNG), then dcci_mpi for each
+#      process count with check=<reference> and detail=<csv>
+#   5. prints one result table per image (time, communication time, speedup, efficiency, imbalance,
+#      correctness) and an original-vs-DCCI figure
+#
+# No graphs here: the full experiment and the graphs come from run_experiments + plot_results.
+# Timing is the MEDIAN of RUNS runs for both the sequential and the MPI program, so the speedup
+# compares like with like.
+# ============================================================================
+import csv
+import glob
+import os
+import random
+import re
+import shlex
+import shutil
+import subprocess
+import zipfile
+
+# ----------------------------------------------------------------- settings
+DATA_DIR = "Dataset"       # folder holding the ready-made images (image1_64x64.png ...)
+REPO_URL = "https://github.com/Florix-2028/Image-Processing-Edge-Directed-Bicubic-Image-Interpolation.git"
+                           # used only when a source file or the images are missing; "" = never clone
+SEQ_SRC = "Sequential"     # sequential source file name in the repo (no extension)
+MPI_SRC = "MPI"            # MPI source file name in the repo (no extension)
+PROCS = [1, 2]             # MPI process counts. Colab has 2 cores: 4 and 8 are oversubscribed (marked with *)
+RUNS = 3                   # timed runs per measurement (the reported time is their median; odd is best)
+NUM_IMAGES = 5             # how many random images to run
+SEED = None                # None = different images every run;  a number (e.g. 7) = same images every time
+MAX_WIDTH = None           # e.g. 2048 = never pick anything wider (faster demo);  None = all sizes
+TIMEOUT = 900              # seconds allowed for one command before it is given up
+
+EXTS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
+SIZE_RE = re.compile(r"^(?P<group>.+)_(?P<w>\d+)x(?P<h>\d+)$")     # image1_64x64 -> group image1, 64 x 64
+WORK_DIR = "demo_run"      # demo files go here, so they never mix with the full experiment results
+CLONE_DIR = "_repo_clone"
+_repo = {"tried": False, "dir": None}
+
+
+def sh(cmd, env=None, timeout=None):
+    """Run a shell command, return the finished process (stdout/stderr captured)."""
+    try:
+        return subprocess.run(cmd, shell=True, capture_output=True, text=True, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {timeout} s")
+
+
+def nat_key(s):
+    """Natural sort: image2 comes before image10."""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
+
+
+def parse_seconds(text):
+    """Both programs print  dcci,<input>,<width>,<height>,<seconds>  : return the seconds (or None)."""
+    for line in text.splitlines():
+        if line.startswith("dcci,"):
+            try:
+                return float(line.strip().split(",")[-1])
+            except ValueError:
+                return None
+    return None
+
+
+def get_repo():
+    """Clone the group repo once. Returns the folder, or None if it cannot be cloned."""
+    if not _repo["tried"] and REPO_URL:
+        _repo["tried"] = True
+        print("Cloning the repo from GitHub ...")
+        shutil.rmtree(CLONE_DIR, ignore_errors=True)
+        r = sh(f"git clone --depth 1 {shlex.quote(REPO_URL)} {CLONE_DIR}")
+        if r.returncode == 0:
+            _repo["dir"] = CLONE_DIR
+        else:
+            print("Could not clone the repo:", r.stderr.strip()[-200:])
+    return _repo["dir"]
+
+
+def find_source(name):
+    """Source file in the current folder (name or name.cpp); otherwise in the cloned repo."""
+    for cand in (name, name + ".cpp"):
+        if os.path.isfile(cand):
+            return cand
+    repo = get_repo()
+    if repo:
+        for cand in (name, name + ".cpp"):
+            p = os.path.join(repo, cand)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+def setup_tools():
+    """Install OpenMPI + OpenCV (skipped if present), compile dcci_seq and dcci_mpi."""
+    need_apt = sh("which mpic++").returncode != 0 or sh("pkg-config --modversion opencv4").returncode != 0
+    if need_apt:
+        print("Installing OpenMPI and OpenCV (about 1-2 minutes) ...")
+        sh("apt-get update -qq && apt-get install -y -qq --no-install-recommends "
+           "libopencv-dev pkg-config openmpi-bin libopenmpi-dev")
+    if sh("which mpic++").returncode != 0 or sh("pkg-config --modversion opencv4").returncode != 0:
+        print("OpenMPI / OpenCV could not be installed.")
+        return False
+
+    seq_src, mpi_src = find_source(SEQ_SRC), find_source(MPI_SRC)
+    if not seq_src or not mpi_src:
+        print(f"Cannot find the source files '{SEQ_SRC}' and '{MPI_SRC}' (looked in the current folder and the repo).")
+        return False
+
+    libs = "`pkg-config --cflags --libs opencv4`"
+    # -x c++ is needed because the repo files have no .cpp extension
+    builds = [("sequential", f"g++ -O2 -std=c++17 -x c++ {shlex.quote(seq_src)} -o dcci_seq {libs}"),
+              ("MPI", f"mpic++ -O2 -std=c++17 -x c++ {shlex.quote(mpi_src)} -o dcci_mpi {libs}")]
+    for label, cmd in builds:
+        comp = sh(cmd)
+        if comp.returncode != 0:
+            errs = [l for l in comp.stderr.splitlines() if "error" in l.lower()]
+            print(f"Compile of the {label} program FAILED:\n" + "\n".join(errs or comp.stderr.splitlines()[-20:]))
+            return False
+    return True
+
+
+def list_images(folder):
+    return sorted(p for p in glob.glob(os.path.join(folder, "**", "*"), recursive=True)
+                  if os.path.isfile(p) and p.lower().endswith(EXTS))
+
+
+def collect_images():
+    """Images in DATA_DIR; if there are none, copy them from the repo, else ask for an upload."""
+    images = list_images(DATA_DIR)
+    if not images:
+        print(f"'{DATA_DIR}/' has no images.")
+        repo = get_repo()
+        src = os.path.join(repo, DATA_DIR) if repo else None
+        if src and os.path.isdir(src):
+            shutil.copytree(src, DATA_DIR, dirs_exist_ok=True)
+        images = list_images(DATA_DIR)
+    if not images:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        print(f"No images in '{DATA_DIR}/'. Upload the images (or one .zip containing them).")
+        try:
+            from google.colab import files
+            for name in files.upload():
+                if name.lower().endswith(".zip"):
+                    with zipfile.ZipFile(name) as z:
+                        for m in z.namelist():
+                            if m.lower().endswith(EXTS) and not m.endswith("/"):
+                                with open(os.path.join(DATA_DIR, os.path.basename(m)), "wb") as out:
+                                    out.write(z.read(m))
+                elif name.lower().endswith(EXTS):
+                    os.replace(name, os.path.join(DATA_DIR, name))
+        except ImportError:
+            print("(not running in Colab: put the images in the folder yourself)")
+        images = list_images(DATA_DIR)
+    return images
+
+
+def describe(path):
+    """Name -> image group and size. image1_64x64 -> group 'image1', 64 x 64 (otherwise read from the file)."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    m = SIZE_RE.match(stem)
+    if m:
+        return {"stem": stem, "path": path, "group": m["group"], "w": int(m["w"]), "h": int(m["h"])}
+    import cv2
+    img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    if img is None:
+        print("[skip, unreadable]", path)
+        return None
+    return {"stem": stem, "path": path, "group": stem, "w": img.shape[1], "h": img.shape[0]}
+
+
+def pick_images(datasets):
+    """Random images, each from a different image group where possible."""
+    pool = [d for d in datasets if MAX_WIDTH is None or d["w"] <= MAX_WIDTH]
+    random.Random(SEED).shuffle(pool)
+    first, rest, seen = [], [], set()
+    for d in pool:
+        (rest if d["group"] in seen else first).append(d)
+        seen.add(d["group"])
+    return (first + rest)[:NUM_IMAGES]
+
+
+def measure(d, procs, env):
+    """Sequential baseline + MPI runs for one image. Returns (seq_s, src_w, src_h, rows) or None."""
+    stem, path = d["stem"], os.path.abspath(d["path"])
+    seq_exe, mpi_exe = os.path.abspath("dcci_seq"), os.path.abspath("dcci_mpi")
+    ref, detail = f"ref_{stem}.png", "detail.csv"
+
+    # sequential: its median time is the baseline, its PNG is the reference for the correctness check
+    r = sh(f"cd {WORK_DIR} && {shlex.quote(seq_exe)} {shlex.quote(path)} {shlex.quote(ref)} {RUNS}", timeout=TIMEOUT)
+    seq_s = parse_seconds(r.stdout)
+    if r.returncode != 0 or seq_s is None:
+        print(f"{stem}: sequential run FAILED: {(r.stderr or r.stdout)[-300:]}")
+        return None
+
+    for p in procs:
+        out = f"out_{stem}.png" if p == procs[0] else "-"      # save the image once, for the figure
+        r = sh(f"cd {WORK_DIR} && mpirun --allow-run-as-root --oversubscribe -np {p} "
+               f"{shlex.quote(mpi_exe)} {shlex.quote(path)} {out} {RUNS} "
+               f"check={shlex.quote(ref)} detail={detail}", env=env, timeout=TIMEOUT)
+        if r.returncode != 0:
+            print(f"{stem} np={p} FAILED: {(r.stderr or r.stdout)[-300:]}")
+
+    found = {}
+    csv_path = os.path.join(WORK_DIR, detail)
+    if os.path.exists(csv_path):
+        with open(csv_path) as f:
+            for row in csv.DictReader(f):
+                if row["image"] == stem:
+                    found[int(row["processes"])] = row
+    if not found:
+        return None
+
+    rows = []
+    for p in sorted(found):
+        row = found[p]
+        t = float(row["median_s"])
+        rows.append({"p": p, "t": t, "comm": float(row["max_comm_s"]), "imb": float(row["imbalance"]),
+                     "diff": int(row["diff_pixels"]), "speedup": seq_s / t, "eff": seq_s / t / p})
+    first = next(iter(found.values()))
+    return seq_s, int(first["src_w"]), int(first["src_h"]), rows
+
+
+def print_table(stem, w, h, seq_s, rows, pos=None, total=None):
+    cores = os.cpu_count() or 1
+    out_mp = (2 * w - 1) * (2 * h - 1) / 1e6
+    counter = f"  [{pos}/{total}]" if pos else ""
+    print(f"\n==== {stem} ====")
+    print(f"({w}x{h}){counter}")
+    print(f"Sequential : {seq_s * 1000:.2f} ms  (median of {RUNS} runs)\n")
+    print(f"{'Processes':<10}{'Time (ms)':>11}{'Comm (ms)':>11}{'Speedup':>10}{'Efficiency':>12}{'Imbalance':>11}")
+    for r in rows:
+        mark = " *" if r["p"] > cores else ""
+        print(f"np={r['p']:<7}"
+              f"{r['t'] * 1000:>11.2f}"
+              f"{r['comm'] * 1000:>11.2f}"
+              f"{r['speedup']:>9.2f}x"
+              f"{r['eff'] * 100:>11.1f}%"
+              f"{r['imb']:>11.2f}{mark}")
+    if any(r["p"] > cores for r in rows):
+        print(f"* more processes than CPU cores ({cores}): speedup is not meaningful")
+    best = min(rows, key=lambda r: r["t"])
+    print(f"\nBest: np={best['p']} ({best['speedup']:.2f}x)")
+    print(f"Throughput (output MP/s): sequential {out_mp / seq_s:.1f} | MPI best {out_mp / best['t']:.1f}")
+    bad = [r["p"] for r in rows if r["diff"] != 0]
+    if bad:
+        print(f"Correctness: CHECK, mismatch or no comparison at np={bad}")
+    else:
+        print("Correctness: MPI output is identical to sequential")
+
+
+def save_summary(stem, w, h, seq_s, rows):
+    """Append the computed numbers (with speedup and efficiency) to demo_run/summary_mpi.csv."""
+    path = os.path.join(WORK_DIR, "summary_mpi.csv")
+    new = not os.path.exists(path)
+    with open(path, "a", newline="") as f:
+        wr = csv.writer(f)
+        if new:
+            wr.writerow(["image", "src_w", "src_h", "processes", "seq_s", "mpi_s", "speedup",
+                         "efficiency", "comm_s", "imbalance", "diff_pixels"])
+        for r in rows:
+            wr.writerow([stem, w, h, r["p"], f"{seq_s:.6f}", f"{r['t']:.6f}", f"{r['speedup']:.4f}",
+                         f"{r['eff']:.4f}", f"{r['comm']:.6f}", f"{r['imb']:.4f}", r["diff"]])
+
+
+def plot_proof(sample):
+    """Original vs DCCI figure for one image."""
+    import cv2
+    import matplotlib.pyplot as plt
+
+    stem = sample["stem"]
+    orig = cv2.imread(sample["path"], cv2.IMREAD_GRAYSCALE)
+    out = cv2.imread(os.path.join(WORK_DIR, f"out_{stem}.png"), cv2.IMREAD_GRAYSCALE)
+    if orig is None or out is None:
+        print(f"No output image for {stem}, figure skipped.")
+        return
+
+    def preview(im):      # shrink very large images for display only
+        f = 1024 / max(im.shape)
+        return im if f >= 1 else cv2.resize(im, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+
+    s = min(64, orig.shape[0], orig.shape[1])
+    y0, x0 = (orig.shape[0] - s) // 2, (orig.shape[1] - s) // 2
+    crop_o = cv2.resize(orig[y0:y0 + s, x0:x0 + s], None, fx=2, fy=2, interpolation=cv2.INTER_NEAREST)
+    crop_u = out[2 * y0:2 * (y0 + s), 2 * x0:2 * (x0 + s)]
+    panels = [(preview(orig), f"Original ({orig.shape[1]}x{orig.shape[0]})"),
+              (preview(out), f"DCCI MPI ({out.shape[1]}x{out.shape[0]})"),
+              (crop_o, "Crop: original (nearest)"),
+              (crop_u, "Crop: DCCI MPI")]
+    fig, ax = plt.subplots(1, 4, figsize=(20, 5.5))
+    for a, (im, title) in zip(ax, panels):
+        a.imshow(im, cmap="gray", vmin=0, vmax=255)
+        a.set_title(title)
+        a.axis("off")
+    fig.suptitle(stem)
+    plt.tight_layout()
+    plt.savefig(os.path.join(WORK_DIR, f"fig_proof_{stem}.png"), dpi=150, bbox_inches="tight")
+    plt.show()
+
+
+def main():
+    print(f"CPU cores available: {os.cpu_count()}")
+    if not setup_tools():
+        return
+    datasets = [d for d in (describe(p) for p in collect_images()) if d]
+    datasets.sort(key=lambda d: nat_key(d["stem"]))
+    chosen = pick_images(datasets)
+    if not chosen:
+        print("No images found.")
+        return
+    print(f"Randomly chose {len(chosen)} of {len(datasets)} images: " + ", ".join(d["stem"] for d in chosen))
+
+    shutil.rmtree(WORK_DIR, ignore_errors=True)     # always measure live
+    os.makedirs(WORK_DIR)
+    env = dict(os.environ)
+    env["OMPI_MCA_btl_vader_single_copy_mechanism"] = "none"    # avoids a harmless MPI warning inside Colab
+    procs = sorted(set(PROCS)) or [1]
+
+    for d in chosen:
+        print(f"\nRunning {d['stem']} ...", flush=True)
+        res = measure(d, procs, env)
+        if res:
+            seq_s, w, h, rows = res
+            print_table(d["stem"], w, h, seq_s, rows, datasets.index(d) + 1, len(datasets))
+            save_summary(d["stem"], w, h, seq_s, rows)
+            plot_proof(d)
+
+    shutil.rmtree(CLONE_DIR, ignore_errors=True)
+    print("\nDone. Numbers with speedup/efficiency are in demo_run/summary_mpi.csv")
+
+
+main()
