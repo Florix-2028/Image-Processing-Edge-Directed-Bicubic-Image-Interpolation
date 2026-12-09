@@ -17,7 +17,7 @@
 // Usage (same style as dcci_seq and dcci_omp):
 //   mpirun -np <P> ./dcci_mpi <input> [output.png | -] [repeats] [psnr] [check=<ref.png>] [detail=<file.csv>]
 //     output.png    : save the upscaled image ("-" or omitted = do not save)
-//     repeats       : number of timed runs (default 5); the MEDIAN is reported (use an odd number)
+//     repeats       : number of timed runs (default 3), after one untimed warm-up run; the MEDIAN is reported (use an odd number)
 //     psnr          : also print PSNR of DCCI and bicubic (not timed)
 //     check=<ref>   : compare the result pixel by pixel with <ref>, the PNG written by dcci_seq
 //     detail=<file> : append one row (compute time, communication time, imbalance, ...) to this CSV file
@@ -299,7 +299,7 @@ int main(int argc, char** argv) {
     // ---- command line (every rank parses the same arguments) ----
     const std::string path = argv[1];
     const std::string outName = argc > 2 ? argv[2] : "-";
-    int repeats = argc > 3 ? std::atoi(argv[3]) : 5;
+    int repeats = argc > 3 ? std::atoi(argv[3]) : 3;
     if (repeats < 1) repeats = 1;
     bool doPsnr = false;
     std::string refPath, detailPath;
@@ -335,6 +335,13 @@ int main(int argc, char** argv) {
             << ". Use at most " << H / HALO << "." << std::endl;
         MPI_Finalize();
         return 1;
+    }
+
+    // ---- warm-up run (not timed): same as dcci_seq, dcci_omp and the CUDA version ----
+    // Every rank must call it because runDcci contains collective operations.
+    {
+        cv::Mat warm;
+        runDcci(rank, size, srcBuf, srcRows, srcCols, warm);
     }
 
     // ---- timed parallel runs ----
