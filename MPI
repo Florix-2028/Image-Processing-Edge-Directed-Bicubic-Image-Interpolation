@@ -1,7 +1,8 @@
 // MPI edge-directed bicubic upscaling (DCCI), row-block decomposition.
 // Output: (2w-1) x (2h-1), identical to the sequential version.
 // Build: mpic++ -std=c++17 -O2 dcci_mpi.cpp -o dcci_mpi $(pkg-config --cflags --libs opencv4)
-// Run  : mpiexec -n 4 MPI.exe <image> [seq_output.png | -] [seq_time_s] [runs=3] [warmup=0]#include <mpi.h>
+// Run  : mpiexec -n 4 MPI.exe <image> [seq_output.png | -] [seq_time_s] [runs=3] [warmup=0]
+#include <mpi.h>
 #include "opencv2/opencv.hpp"
 #include <algorithm>
 #include <cmath>
