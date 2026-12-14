@@ -96,8 +96,8 @@ static void dcciStep(const std::vector<float>& I_in, std::vector<float>& I_out, 
             }
             else {
                 // Border handling: average nearest known neighbours
-                static const int N1[4][2] = { { 1,1 },{ 1,-1 },{ -1,1 },{ -1,-1 } };
-                static const int N2[4][2] = { { 1,0 },{ -1,0 },{ 0,1 },{ 0,-1 } };
+                static const int N1[4][2] = { {1,1},{1,-1},{-1,1},{-1,-1} };
+                static const int N2[4][2] = { {1,0},{-1,0},{0,1},{0,-1} };
                 float sum = 0.0f; int cnt = 0;
                 for (int k = 0; k < 4; ++k) {
                     const int* n = step == 1 ? N1[k] : N2[k];
@@ -228,7 +228,7 @@ int main(int argc, char** argv) {
     }
     const std::string path = argv[1];
     const std::string outName = argc > 2 ? argv[2] : "-";
-    int repeats = argc > 3 ? std::atoi(argv[3]) : 5;
+    int repeats = argc > 3 ? std::atoi(argv[3]) : 3;
     if (repeats < 1) repeats = 1;
     bool doPsnr = false, doCheck = false;
     for (int i = 4; i < argc; ++i) {
@@ -290,6 +290,6 @@ int main(int argc, char** argv) {
 
     // The line run_experiments.py reads: dcci,<input>,<width>,<height>,<seconds>
     std::cout << std::fixed << std::setprecision(6)
-        << "dcci," << path << "," << img.cols << "," << img.rows << "," << seconds << std::endl;
+              << "dcci," << path << "," << img.cols << "," << img.rows << "," << seconds << std::endl;
     return 0;
 }
