@@ -355,6 +355,19 @@ int main(int argc,char** argv){
     return 1;
   }
   const cv::Mat img = toGray(color);
+    if(argc > 3 && string(argv[3]) == "batch"){
+    const int repeats = max(1, atoi(argv[2]));
+    edbUpscaleCUDA(img);  
+    double total = 0.0;
+    for(int r = 0; r < repeats; ++r){
+      auto t0 = chrono::steady_clock::now();
+      edbUpscaleCUDA(img);
+      auto t1 = chrono::steady_clock::now();
+      total += chrono::duration<double>(t1 - t0).count();
+    }
+    printf("dcci,%s,%d,%d,%.6f\n", path.c_str(), img.cols, img.rows, total / repeats);
+    return 0;
+  }
 
   // Make sure a GPU is available and print its name.
   int devCount = 0;
