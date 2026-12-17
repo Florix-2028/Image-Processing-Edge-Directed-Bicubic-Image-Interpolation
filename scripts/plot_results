@@ -1,7 +1,7 @@
 """Create readable comparison graphs from run_experiments.py output.
 
 Usage: python plot_results.py results.csv --out graphs
-Each plotted timing point is the median across images of that size, with the
+Each plotted timing point is the mean across images of that size, with the
 fastest tested worker count selected for each parallel implementation.
 """
 import argparse
@@ -22,11 +22,11 @@ source = Path(args.csv)
 if not source.is_file():
     raise SystemExit(f"Results CSV not found: {source}")
 df = pd.read_csv(source)
-required = {"label", "file", "width", "height", "pixels", "file_bytes", "threads", "seconds"}
+required = {"label", "file", "width", "height", "pixels", "threads", "seconds"}
 missing = required - set(df.columns)
 if missing:
     raise SystemExit(f"CSV missing columns: {', '.join(sorted(missing))}")
-for col in ("width", "height", "pixels", "file_bytes", "threads", "seconds"):
+for col in ("width", "height", "pixels", "threads", "seconds"):
     df[col] = pd.to_numeric(df[col], errors="coerce")
 df["label"] = df["label"].astype(str).str.lower()
 df = df.dropna(subset=["label", "width", "height", "pixels", "threads", "seconds"])
@@ -42,11 +42,10 @@ labels += [label for label in dict.fromkeys(df.label) if label not in labels]
 if "seq" not in labels:
     print("WARNING: no 'seq' label; sequential comparison and speedup graph are unavailable")
 
-# First take the median over repeated/image runs for each implementation,
+# First take the mean over repeated/image runs for each implementation,
 # worker count and image size. Keep dimensions for clear categorical x labels.
 summary = (df.groupby(["label", "threads", "pixels"], as_index=False)
-             .agg(seconds=("seconds", "median"),
-                  file_bytes=("file_bytes", "median"),
+             .agg(seconds=("seconds", "mean"),
                   width=("width", "first"),
                   height=("height", "first"),
                   image_count=("file", "nunique")))
@@ -69,30 +68,32 @@ def choose_fastest(rows):
     # For each input size, select the fastest measured worker configuration.
     return rows.loc[rows.groupby("pixels").seconds.idxmin()].copy().sort_values("pixels")
 
-# Execution-time comparison. Categorical dimensions avoid scientific-notation
-# pixel-count labels; log y is retained for the large timing range and labeled.
-fig, ax = plt.subplots(figsize=(10, 5.8))
-for label in labels:
-    rows = choose_fastest(summary[summary.label == label])
-    if rows.empty:
-        continue
-    xlabels = [f"{int(w)}×{int(h)}" for w, h in zip(rows.width, rows.height)]
-    suffix = " (fastest tested workers)" if label not in ("seq", "seq_colab", "cuda") and rows.threads.nunique() > 1 else ""
-    ax.plot(xlabels, rows.seconds * 1000, marker="o", linewidth=2,
-            label=display_name(label) + suffix, color=colors.get(label))
-ax.set_yscale("log")
-ax.yaxis.set_major_locator(LogLocator(base=10))
-ax.yaxis.set_major_formatter(FuncFormatter(ms_tick))
-ax.yaxis.set_minor_formatter(NullFormatter())
-ax.set_xlabel("Input dimensions (width × height)")
-ax.set_ylabel("Median end-to-end time (ms, logarithmic scale)")
-ax.set_title("Execution time by input size")
-ax.grid(True, which="both", alpha=0.25)
-ax.legend(fontsize=8)
-ax.tick_params(axis="x", rotation=25)
+# Execution time: two panels, because the laptop and Colab are different machines.
+panels = [("Laptop (CPU)", ["seq", "omp", "mpi"]), ("Colab", ["seq_colab", "cuda"])]
+fig, axes = plt.subplots(1, 2, figsize=(14, 5.8), sharey=True)
+for ax, (title, group) in zip(axes, panels):
+    for label in group:
+        if label not in labels:
+            continue
+        rows = choose_fastest(summary[summary.label == label])
+        xlabels = [f"{int(w)}×{int(h)}" for w, h in zip(rows.width, rows.height)]
+        suffix = " (fastest tested workers)" if label in ("omp", "mpi") else ""
+        ax.plot(xlabels, rows.seconds * 1000, marker="o", linewidth=2,
+                label=display_name(label) + suffix, color=colors.get(label))
+    ax.set_yscale("log")
+    ax.yaxis.set_major_locator(LogLocator(base=10))
+    ax.yaxis.set_major_formatter(FuncFormatter(ms_tick))
+    ax.yaxis.set_minor_formatter(NullFormatter())
+    ax.set_xlabel("Input dimensions (width × height)")
+    ax.set_title(title)
+    ax.grid(True, which="both", alpha=0.25)
+    ax.legend(fontsize=8)
+    ax.tick_params(axis="x", rotation=25)
+axes[0].set_ylabel("Mean end-to-end time (ms, logarithmic scale)")
+fig.suptitle("Execution time by input size (each machine compared separately)")
 finish(fig, "execution_time_by_size")
 
-# Parallel speedup relative to the sequential median from the same machine.
+# Parallel speedup relative to the sequential mean from the same machine.
 fig, ax = plt.subplots(figsize=(10, 5.8))
 plotted_speedup = False
 for label in labels:
@@ -102,7 +103,7 @@ for label in labels:
     if base_label not in labels:
         print(f"WARNING: no '{base_label}' rows, so '{label}' is left out of the speedup graph")
         continue
-    baseline = summary[summary.label == base_label].groupby("pixels").seconds.median()
+    baseline = summary[summary.label == base_label].groupby("pixels").seconds.mean()
     rows = choose_fastest(summary[summary.label == label])
     rows["speedup"] = rows.pixels.map(baseline) / rows.seconds
     rows = rows.dropna(subset=["speedup"])
@@ -135,7 +136,7 @@ for label in labels:
     if rows.empty:
         continue
     largest_pixels = rows.pixels.max()
-    rows = rows[rows.pixels == largest_pixels].groupby("threads", as_index=False).seconds.median().sort_values("threads")
+    rows = rows[rows.pixels == largest_pixels].groupby("threads", as_index=False).seconds.mean().sort_values("threads")
     if rows.threads.nunique() < 2:
         continue
     one_worker = rows.loc[rows.threads == rows.threads.min(), "seconds"].iloc[0]
@@ -151,26 +152,5 @@ if plotted:
     finish(fig, "speedup_vs_workers")
 else:
     plt.close(fig)
-
-# Supplementary view of compressed file size. This is distinct from decoded
-# image dimensions and is kept separate from the main performance comparison.
-fig, ax = plt.subplots(figsize=(9, 5.5))
-for label in labels:
-    rows = df[df.label == label].copy()
-    if rows.empty:
-        continue
-    ax.scatter(rows.file_bytes / (1024 * 1024), rows.seconds * 1000,
-               s=16, alpha=0.55, label=display_name(label),
-               color=colors.get(label))
-ax.set_yscale("log")
-ax.yaxis.set_major_locator(LogLocator(base=10))
-ax.yaxis.set_major_formatter(FuncFormatter(ms_tick))
-ax.yaxis.set_minor_formatter(NullFormatter())
-ax.set_xlabel("Compressed input file size (MiB)")
-ax.set_ylabel("Execution time (ms, logarithmic scale)")
-ax.set_title("Execution time vs. compressed file size (supplementary)")
-ax.grid(True, which="both", alpha=0.25)
-ax.legend(fontsize=8)
-finish(fig, "execution_time_vs_file_size")
 
 print(f"Saved graphs and summary CSV to {out.resolve()}")
