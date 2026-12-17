@@ -36,7 +36,7 @@ if df.empty:
 
 out = Path(args.out)
 out.mkdir(parents=True, exist_ok=True)
-preferred = ["seq", "cuda", "omp", "mpi"]
+preferred = ["seq", "seq_colab", "cuda", "omp", "mpi"]
 labels = [label for label in preferred if label in set(df.label)]
 labels += [label for label in dict.fromkeys(df.label) if label not in labels]
 if "seq" not in labels:
@@ -52,8 +52,11 @@ summary = (df.groupby(["label", "threads", "pixels"], as_index=False)
                   image_count=("file", "nunique")))
 summary.to_csv(out / "summary_by_image_size.csv", index=False)
 
-names = {"seq": "Sequential", "cuda": "CUDA", "omp": "OpenMP", "mpi": "MPI"}
-colors = {"seq": "#555555", "cuda": "#d55e00", "omp": "#0072b2", "mpi": "#009e73"}
+names = {"seq": "Sequential (laptop)", "seq_colab": "Sequential (Colab)",
+         "cuda": "CUDA (Colab)", "omp": "OpenMP (laptop)", "mpi": "MPI (laptop)"}
+# Each method is compared with the sequential run from the same machine.
+baseline_of = {"cuda": "seq_colab", "omp": "seq", "mpi": "seq"}
+colors = {"seq": "#555555", "seq_colab": "#cc79a7", "cuda": "#d55e00", "omp": "#0072b2", "mpi": "#009e73"}
 def display_name(label):
     return names.get(label, label.upper())
 def finish(fig, name):
@@ -74,7 +77,7 @@ for label in labels:
     if rows.empty:
         continue
     xlabels = [f"{int(w)}×{int(h)}" for w, h in zip(rows.width, rows.height)]
-    suffix = " (fastest tested workers)" if label not in ("seq", "cuda") and rows.threads.nunique() > 1 else ""
+    suffix = " (fastest tested workers)" if label not in ("seq", "seq_colab", "cuda") and rows.threads.nunique() > 1 else ""
     ax.plot(xlabels, rows.seconds * 1000, marker="o", linewidth=2,
             label=display_name(label) + suffix, color=colors.get(label))
 ax.set_yscale("log")
@@ -89,38 +92,44 @@ ax.legend(fontsize=8)
 ax.tick_params(axis="x", rotation=25)
 finish(fig, "execution_time_by_size")
 
-# Parallel speedup relative to the sequential median for the same input size.
-if "seq" in labels:
-    baseline = (summary[summary.label == "seq"]
-                .groupby("pixels").seconds.median())
-    fig, ax = plt.subplots(figsize=(10, 5.8))
-    for label in labels:
-        if label == "seq":
-            continue
-        rows = choose_fastest(summary[summary.label == label])
-        rows["speedup"] = rows.apply(
-            lambda row: baseline.get(row.pixels, float("nan")) / row.seconds, axis=1)
-        rows = rows.dropna(subset=["speedup"])
-        if rows.empty:
-            continue
-        xlabels = [f"{int(w)}×{int(h)}" for w, h in zip(rows.width, rows.height)]
-        suffix = " (fastest tested workers)" if label in ("omp", "mpi") and rows.threads.nunique() > 1 else ""
-        ax.plot(xlabels, rows.speedup, marker="o", linewidth=2,
-                label=display_name(label) + suffix, color=colors.get(label))
+# Parallel speedup relative to the sequential median from the same machine.
+fig, ax = plt.subplots(figsize=(10, 5.8))
+plotted_speedup = False
+for label in labels:
+    if label in ("seq", "seq_colab"):
+        continue
+    base_label = baseline_of.get(label, "seq")
+    if base_label not in labels:
+        print(f"WARNING: no '{base_label}' rows, so '{label}' is left out of the speedup graph")
+        continue
+    baseline = summary[summary.label == base_label].groupby("pixels").seconds.median()
+    rows = choose_fastest(summary[summary.label == label])
+    rows["speedup"] = rows.pixels.map(baseline) / rows.seconds
+    rows = rows.dropna(subset=["speedup"])
+    if rows.empty:
+        continue
+    xlabels = [f"{int(w)}×{int(h)}" for w, h in zip(rows.width, rows.height)]
+    suffix = " (fastest tested workers)" if label in ("omp", "mpi") and rows.threads.nunique() > 1 else ""
+    ax.plot(xlabels, rows.speedup, marker="o", linewidth=2,
+            label=display_name(label) + suffix, color=colors.get(label))
+    plotted_speedup = True
+if plotted_speedup:
     ax.axhline(1, color="gray", linestyle="--", linewidth=1, label="Sequential baseline (1×)")
     ax.set_xlabel("Input dimensions (width × height)")
     ax.set_ylabel("Speedup (sequential time ÷ parallel time)")
-    ax.set_title("Speedup relative to Sequential")
+    ax.set_title("Speedup relative to Sequential on the same machine")
     ax.grid(True, alpha=0.25)
     ax.legend(fontsize=8)
     ax.tick_params(axis="x", rotation=25)
     finish(fig, "speedup_vs_sequential_by_size")
+else:
+    plt.close(fig)
 
 # Worker-count scaling for the largest input size available for each method.
 fig, ax = plt.subplots(figsize=(8, 5.5))
 plotted = False
 for label in labels:
-    if label in ("seq", "cuda"):
+    if label in ("seq", "seq_colab", "cuda"):
         continue
     rows = summary[summary.label == label]
     if rows.empty:
@@ -142,5 +151,26 @@ if plotted:
     finish(fig, "speedup_vs_workers")
 else:
     plt.close(fig)
+
+# Supplementary view of compressed file size. This is distinct from decoded
+# image dimensions and is kept separate from the main performance comparison.
+fig, ax = plt.subplots(figsize=(9, 5.5))
+for label in labels:
+    rows = df[df.label == label].copy()
+    if rows.empty:
+        continue
+    ax.scatter(rows.file_bytes / (1024 * 1024), rows.seconds * 1000,
+               s=16, alpha=0.55, label=display_name(label),
+               color=colors.get(label))
+ax.set_yscale("log")
+ax.yaxis.set_major_locator(LogLocator(base=10))
+ax.yaxis.set_major_formatter(FuncFormatter(ms_tick))
+ax.yaxis.set_minor_formatter(NullFormatter())
+ax.set_xlabel("Compressed input file size (MiB)")
+ax.set_ylabel("Execution time (ms, logarithmic scale)")
+ax.set_title("Execution time vs. compressed file size (supplementary)")
+ax.grid(True, which="both", alpha=0.25)
+ax.legend(fontsize=8)
+finish(fig, "execution_time_vs_file_size")
 
 print(f"Saved graphs and summary CSV to {out.resolve()}")
